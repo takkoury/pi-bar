@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import statusline from "../src/index.ts";
+import bar from "../src/index.ts";
 import { assistant, entry } from "./fixtures.ts";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -17,7 +17,7 @@ function harness(t: TestContext, mode: ExtensionContext["mode"] = "tui") {
   const handlers = new Map<string, Handler>();
   const notifications: string[] = [];
   const cwd = mkdtempSync(join(tmpdir(), "pi-bar-extension-"));
-  let command: Command | undefined;
+  const commands = new Map<string, Command>();
   let footer: ReturnType<FooterFactory> | undefined;
   let renders = 0;
   let subscriptions = 0;
@@ -29,8 +29,9 @@ function harness(t: TestContext, mode: ExtensionContext["mode"] = "tui") {
     on(name: string, handler: Handler) {
       handlers.set(name, handler);
     },
-    registerCommand(_name: string, options: { handler: Command }) {
-      command = options.handler;
+    registerCommand(name: string, options: { handler: Command }) {
+      assert.ok(!commands.has(name));
+      commands.set(name, options.handler);
     },
     getThinkingLevel: () => "high",
     appendEntry(customType: string, data: unknown) {
@@ -41,7 +42,7 @@ function harness(t: TestContext, mode: ExtensionContext["mode"] = "tui") {
     mode,
     hasUI: mode === "tui" || mode === "rpc",
     cwd,
-    model: { id: "gpt-test", contextWindow: 500000 },
+    model: { provider: "openai", id: "gpt-test", contextWindow: 500000 },
     thinkingLevel: "high",
     getContextUsage: () => ({
       tokens: contextTokens,
@@ -74,7 +75,7 @@ function harness(t: TestContext, mode: ExtensionContext["mode"] = "tui") {
           {
             getGitBranch: () => null,
             getAvailableProviderCount: () => 1,
-            getExtensionStatuses: () => new Map([["test", "external status"]]),
+            getExtensionStatuses: () => new Map(),
             onBranchChange: () => {
               subscriptions++;
               return () => {
@@ -93,14 +94,17 @@ function harness(t: TestContext, mode: ExtensionContext["mode"] = "tui") {
     await emit("session_shutdown");
     await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  statusline(pi);
+  bar(pi);
   return {
+    commands,
     ctx,
     entries,
     notifications,
     emit,
     run: async (args: string) => {
-      await command?.(args, ctx);
+      const command = commands.get("bar");
+      assert.ok(command, "/bar must be registered");
+      await command(args, ctx);
     },
     rows: () => footer?.render(160).map(stripVTControlCharacters),
     state: () => ({ renders, subscriptions, statsReads, footer }),
@@ -130,13 +134,14 @@ test("extension lifecycle: continuation, final result, abort/error, model/thinki
   await h.emit("agent_start");
   await h.emit("agent_settled", { aborted: false });
   assert.match(h.rows()![1], /✓ done/);
-  assert.match(h.rows()![1], /50 tok\/s avg/);
+  assert.match(h.rows()![1], /50tk\/s/);
+  assert.doesNotMatch(h.rows()![1], /avg/);
   assert.equal(h.entries.at(-1)?.type, "custom");
 
   await h.emit("before_agent_start");
   await h.emit("agent_settled", { aborted: true });
   assert.match(h.rows()![1], /■ aborted/);
-  assert.doesNotMatch(h.rows()![1], /tok\/s/);
+  assert.doesNotMatch(h.rows()![1], /tk\/s/);
   await h.emit("before_agent_start");
   await h.emit("message_end", { message: assistant({ stopReason: "error" }) });
   await h.emit("agent_settled", { aborted: false });
@@ -144,23 +149,37 @@ test("extension lifecycle: continuation, final result, abort/error, model/thinki
 
   h.setTokens(null);
   await h.emit("session_compact");
-  assert.match(h.rows()![1], /\?\/500k/);
+  assert.match(h.rows()![1], /\?▰+ 500k \?%/);
   h.setTokens(20000);
   await h.emit("model_select");
-  assert.match(h.rows()![1], /20k\/500k/);
+  assert.match(h.rows()![1], /20k▰+ 500k 4%/);
   h.ctx.thinkingLevel = "low";
   await h.emit("thinking_level_select");
-  assert.match(h.rows()![0], /gpt-test · low/);
+  assert.match(h.rows()![0], /\[openai\] gpt-test \[low\]/);
   await h.run("off");
   assert.equal(h.state().subscriptions, 0);
   await h.run("on");
-  await h.run("line");
   assert.equal(h.state().subscriptions, 1);
-  assert.match(h.rows()![1], /━/);
-  await h.run("statuses");
-  assert.deepEqual(h.notifications, ["test: external status"]);
+  assert.match(h.rows()![1], /20k▰{8} 500k 4%/);
+  assert.deepEqual(h.notifications, []);
   await h.emit("session_shutdown");
   assert.equal(h.state().subscriptions, 0);
+});
+
+test("only /bar is registered; removed and unknown subcommands do not change footer state", async (t) => {
+  const h = harness(t);
+  assert.deepEqual([...h.commands.keys()], ["bar"]);
+  await h.emit("session_start");
+  for (const enabled of [true, false]) {
+    if (!enabled) await h.run("off");
+    const original = h.state().footer;
+    for (const action of ["cells", "line", "refresh", "statuses", "unknown", "on off"]) {
+      await h.run(action);
+      assert.equal(h.notifications.pop(), "/bar [on|off]");
+      assert.equal(h.state().footer, original);
+      assert.equal(h.state().subscriptions, enabled ? 1 : 0);
+    }
+  }
 });
 
 test("print, JSON and RPC modes never install footer, poll Git or persist task state", async (t) => {
@@ -195,9 +214,12 @@ test("on is idempotent; old footer disposal cannot detach a new installation", a
   const h = harness(t);
   await h.emit("session_start");
   const original = h.state().footer!;
-  await h.run("on");
+  await h.run(" on ");
   assert.equal(h.state().footer, original);
+  await h.run(" off ");
   await h.run("off");
+  assert.equal(h.state().footer, undefined);
+  assert.equal(h.state().subscriptions, 0);
   await h.run("on");
   assert.notEqual(h.state().footer, original);
   original.dispose?.();
@@ -206,7 +228,7 @@ test("on is idempotent; old footer disposal cannot detach a new installation", a
   assert.match(h.rows()![1], /● working/);
   await h.run("");
   assert.equal(h.state().footer, undefined);
-  await h.run("");
+  await h.run("  ");
   assert.equal(h.state().subscriptions, 1);
 });
 
@@ -218,23 +240,38 @@ test("statistics cache avoids rescanning history until its inputs change", async
   assert.equal(h.state().statsReads, 1);
 
   h.entries.push(entry({ type: "message", message: assistant() }));
-  assert.match(h.rows()![1], /in 400 · out 200/);
+  assert.match(h.rows()![1], /↑400 ↓200/);
   assert.equal(h.state().statsReads, 2);
 
   h.setTokens(20000);
   h.state().footer!.invalidate();
-  assert.match(h.rows()![1], /20k\/500k/);
+  assert.match(h.rows()![1], /20k▰+ 500k 4%/);
   assert.equal(h.state().statsReads, 3);
 
   h.setTokens(30000);
   h.setSession("replacement");
-  assert.match(h.rows()![1], /30k\/500k/);
+  assert.match(h.rows()![1], /30k▰+ 500k 6%/);
   assert.equal(h.state().statsReads, 4);
 
   h.setTokens(40000);
   h.ctx.model = { ...h.ctx.model!, id: "replacement-model" };
-  assert.match(h.rows()![1], /40k\/500k/);
+  assert.match(h.rows()![1], /40k▰+ 500k 8%/);
   assert.equal(h.state().statsReads, 5);
+});
+
+test("model label follows provider changes and handles no selected model", async (t) => {
+  const h = harness(t);
+  await h.emit("session_start");
+  assert.match(h.rows()![0], /\[openai\] gpt-test \[high\]/);
+
+  h.ctx.model = { ...h.ctx.model!, provider: "custom" };
+  await h.emit("model_select");
+  assert.match(h.rows()![0], /\[custom\] gpt-test \[high\]/);
+
+  h.ctx.model = undefined;
+  await h.emit("model_select");
+  assert.match(h.rows()![0], /no model \[high\]/);
+  assert.doesNotMatch(h.rows()![0], /\[custom\]|undefined/);
 });
 
 test("tree navigation restores task state and duplicate settlement does not persist twice", async (t) => {

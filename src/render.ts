@@ -4,14 +4,24 @@ import { parseColor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tu
 import type { GitSnapshot } from "./git.ts";
 import type { TaskSnapshot, UsageTotals } from "./metrics.ts";
 
-export type Tone = "text" | "dim" | "separator" | "blue" | "lavender" | "green" | "gold" | "amber" | "red" | "track";
-export interface Segment {
+type Tone =
+  | "text"
+  | "dim"
+  | "separator"
+  | "blue"
+  | "lavender"
+  | "green"
+  | "amber"
+  | "red"
+  | "track"
+  | `thinking-${"minimal" | "low" | "medium" | "high" | "xhigh" | "max"}`;
+interface Segment {
   text: string;
   tone: Tone;
   pulse?: boolean;
 }
-export type Parts = Segment[];
-export interface Pair {
+type Parts = Segment[];
+interface Pair {
   left: Parts;
   right: Parts;
 }
@@ -26,10 +36,10 @@ export interface FooterData {
   git: GitSnapshot;
   usage: UsageTotals;
   context: { tokens: number | null; capacity: number };
+  provider: string;
   model: string;
   thinking: string;
   task: TaskSnapshot;
-  meter?: "cells" | "line";
 }
 
 const MIN_PAIR_GAP = 4;
@@ -41,33 +51,53 @@ const taskStyles = {
   idle: ["○", "dim"],
 } as const satisfies Record<TaskSnapshot["state"], readonly [string, Tone]>;
 
-// Approved prototype palette. Background stays owned by the terminal/pi theme.
+const thinkingTones = new Map<string, Tone>([
+  ["minimal", "thinking-minimal"],
+  ["low", "thinking-low"],
+  ["medium", "thinking-medium"],
+  ["high", "thinking-high"],
+  ["xhigh", "thinking-xhigh"],
+  ["max", "thinking-max"],
+]);
+
+// Blue encodes capacity, purple computation; green/amber/red encode status.
+// Background stays owned by the terminal/pi theme.
 const palettes = {
   dark: {
     text: "#e5e8ee",
-    dim: "#8993a2",
-    separator: "#747e8b",
+    dim: "#9aa6b5",
+    separator: "#667181",
     blue: "#98bce5",
     lavender: "#c2abe7",
     green: "#9ac9b3",
-    gold: "#e6c891",
     amber: "#e3b574",
     red: "#e68f91",
     track: "#444d5a",
+    "thinking-minimal": "#aaa4b3",
+    "thinking-low": "#b4a6c7",
+    "thinking-medium": "#bba5da",
+    "thinking-high": "#c5a3ed",
+    "thinking-xhigh": "#d0a6ff",
+    "thinking-max": "#e0baff",
   },
   light: {
     text: "#293445",
-    dim: "#637286",
+    dim: "#5e6c7c",
     separator: "#7c899a",
     blue: "#376ba2",
     lavender: "#77549b",
     green: "#34715c",
-    gold: "#876322",
     amber: "#996019",
     red: "#b2434e",
     track: "#c3ceda",
+    "thinking-minimal": "#706779",
+    "thinking-low": "#705c86",
+    "thinking-medium": "#704e99",
+    "thinking-high": "#6d3dad",
+    "thinking-xhigh": "#6627bf",
+    "thinking-max": "#5912cc",
   },
-};
+} satisfies Record<"dark" | "light", Record<Tone, string>>;
 const colors = Object.fromEntries(
   Object.entries(palettes).map(([appearance, palette]) => [
     appearance,
@@ -100,55 +130,52 @@ export function formatNumber(value: number): string {
   return `${Number((value / 1_000_000).toFixed(1))}M`;
 }
 
-export function formatDuration(ms: number): string {
+export function formatDuration(ms: number, style: "clock" | "units" = "clock"): string {
   const seconds = Math.floor(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600)
-    return `${Math.floor(seconds / 60)}m${seconds % 60 ? `${String(seconds % 60).padStart(2, "0")}s` : ""}`;
-  return `${Math.floor(seconds / 3600)}h${Math.floor((seconds % 3600) / 60)}m`;
+  const parts: [number, string][] = [[seconds % 60, "s"]];
+  if (seconds >= 60) parts.unshift([Math.floor(seconds / 60) % 60, "m"]);
+  if (seconds >= 3600) parts.unshift([Math.floor(seconds / 3600), "h"]);
+  return parts
+    .map(([value, unit]) => String(value).padStart(2, "0") + (style === "units" ? unit : ""))
+    .join(style === "units" ? "" : ":");
 }
 
-export const contextTone = (percent: number): Tone => (percent >= 90 ? "red" : percent >= 70 ? "amber" : "blue");
+const contextTone = (percent: number): Tone => (percent >= 90 ? "red" : percent >= 70 ? "amber" : "blue");
 
 function gitVariants(data: GitSnapshot): Variants {
   const repo = cleanText(data.repo);
   const branch = cleanText(data.branch);
   const identity = (short = false): Parts =>
-    joinGroups(
-      [
-        [segment(short ? truncateToWidth(repo, 9, "…") : repo)],
-        ...(data.kind === "repo" ? [[segment(short ? truncateToWidth(branch, 14, "…") : branch, "lavender")]] : []),
-      ],
-      " / ",
-    );
+    joinGroups([
+      [segment(short ? truncateToWidth(repo, 9, "…") : repo)],
+      ...(data.kind === "repo" ? [[segment(short ? truncateToWidth(branch, 14, "…") : branch)]] : []),
+    ]);
   if (data.kind !== "repo") {
     const label =
       data.kind === "loading" ? "checking Git…" : data.kind === "not-repo" ? "not a Git repo" : "Git unavailable";
-    return [
-      variant(joinGroups([identity(), [segment(label, data.kind === "error" ? "amber" : "dim")]])),
-      variant([segment(label, "dim")]),
-    ];
+    const tone = data.kind === "error" ? "amber" : "dim";
+    return [variant(joinGroups([identity(), [segment(label, tone)]])), variant([segment(label, tone)])];
   }
 
   const dirty: Parts[] = [];
   if (data.conflicts) dirty.push(metric(data.conflicts, "conflicts", "red"));
   if (data.modified) dirty.push(metric(data.modified, "modified", "amber"));
   if (data.staged) dirty.push(metric(data.staged, "staged", "green"));
-  if (data.untracked) dirty.push(metric(data.untracked, "untracked", "dim"));
-  if (!dirty.length) dirty.push([segment("clean", "green")]);
+  if (data.untracked) dirty.push(metric(data.untracked, "untracked", "amber"));
+  if (!dirty.length) dirty.push([segment("clean", "dim")]);
   const compactDirty = data.conflicts
     ? metric(data.conflicts, "conflicts", "red")
     : data.dirtyFiles
       ? metric(data.dirtyFiles, "dirty", "amber")
-      : [segment("clean", "green")];
+      : [segment("clean", "dim")];
 
   const difference: Parts[] = [];
   if (!data.upstream) difference.push([segment("no upstream", "dim")]);
   else if (data.ahead === null || data.behind === null) difference.push([segment("upstream unknown", "amber")]);
   else {
-    if (data.ahead) difference.push(metric(data.ahead, "ahead", "green"));
+    if (data.ahead) difference.push(metric(data.ahead, "ahead", "blue"));
     if (data.behind) difference.push(metric(data.behind, "behind", "amber"));
-    if (!data.ahead && !data.behind) difference.push([segment("synced", "green")]);
+    if (!data.ahead && !data.behind) difference.push([segment("synced", "dim")]);
   }
   const remote: Parts =
     !data.upstream || data.remoteState === "fresh"
@@ -167,20 +194,21 @@ function gitVariants(data: GitSnapshot): Variants {
     variant(joinGroups([shortIdentity, local, compactDirty, comparison])),
     variant(joinGroups([shortIdentity, priority, ...noUpstream]), true),
     // At tiny widths, preserve warnings before spending columns on a long repository name.
-    variant(joinGroups([priority, ...noUpstream, [segment(truncateToWidth(branch, 10, "…"), "lavender")]]), true),
+    variant(joinGroups([priority, ...noUpstream, [segment(truncateToWidth(branch, 10, "…"))]]), true),
     variant(priority, true),
   ];
 }
 
 function modelVariants(data: FooterData): Variants {
+  const provider = cleanText(data.provider);
+  const prefix = provider ? `[${provider}] ` : "";
   const model = cleanText(data.model || "no model");
   const short = model.replace(/^claude-/, "");
-  const level = [segment(" · ", "separator"), segment(cleanText(data.thinking), "dim")];
-  return [
-    variant([segment(model, "dim"), ...level]),
-    variant([segment(short, "dim"), ...level]),
-    variant([segment(truncateToWidth(short, 22, "…"), "dim")]),
-  ];
+  const thinking = cleanText(data.thinking);
+  const level = [segment(" [", "dim"), segment(thinking, thinkingTones.get(thinking) ?? "dim"), segment("]", "dim")];
+  const label = (name: string): Variant =>
+    variant([segment(prefix, "dim"), segment(name, model === "no model" ? "dim" : "text"), ...level]);
+  return [label(model), label(short), label(truncateToWidth(short, 22, "…"))];
 }
 
 function usageVariants(data: FooterData): Variants {
@@ -191,46 +219,47 @@ function usageVariants(data: FooterData): Variants {
   const tone = known ? contextTone(percent) : "dim";
   const context = (cells: number): Parts => {
     const filled = known ? Math.round((Math.max(0, Math.min(100, percent)) * cells) / 100) : 0;
-    const glyph = data.meter === "line" ? "━" : "▰";
     return [
-      segment(`${known ? formatNumber(tokens) : "?"}/${validCapacity ? formatNumber(capacity) : "?"}`, tone),
-      segment(" "),
-      segment(glyph.repeat(filled), tone),
-      segment(glyph.repeat(cells - filled), "track"),
+      segment(known ? formatNumber(tokens) : "?", tone),
+      segment("▰".repeat(filled), tone),
+      segment("▰".repeat(cells - filled), "track"),
+      segment(` ${validCapacity ? formatNumber(capacity) : "?"}`, "dim"),
+      segment(` ${known ? Math.round(percent) : "?"}%`, tone),
     ];
   };
   const io = [
-    segment(`in ${formatNumber(data.usage.input)}`, "lavender"),
-    segment(" · ", "separator"),
-    segment(`out ${formatNumber(data.usage.output)}`, "lavender"),
+    segment(`↑${formatNumber(data.usage.input)}`, "lavender"),
+    segment(" "),
+    segment(`↓${formatNumber(data.usage.output)}`, "lavender"),
   ];
-  const cache = data.usage.cache === null ? [] : [segment(`cache ${Math.round(data.usage.cache)}%`, "green")];
-  const cost = [segment(`$${data.usage.cost.toFixed(3)}`, "gold")];
+  const cache =
+    data.usage.cache === null ? [] : [segment("cache ", "dim"), segment(`${Math.round(data.usage.cache)}%`)];
+  const cost = [segment(`$${data.usage.cost.toFixed(3)}`)];
   return [
-    variant(joinGroups([context(12), io, cache, cost])),
     variant(joinGroups([context(8), io, cache, cost])),
-    variant(joinGroups([context(8), io, cost])),
-    variant(joinGroups([context(8), cost])),
+    variant(joinGroups([context(6), io, cache, cost])),
+    variant(joinGroups([context(6), io, cost])),
+    variant(joinGroups([context(6), cost])),
     variant(joinGroups([context(4), cost])),
     variant(context(4)),
   ];
 }
 
-export function taskVariants(task: TaskSnapshot): Variants {
+function taskVariants(task: TaskSnapshot): Variants {
   const [icon, tone] = taskStyles[task.state];
   const status = [{ ...segment(icon, tone), pulse: task.state === "working" }, segment(` ${task.state}`, tone)];
   if (task.state === "idle") return [variant(status)];
-  const time = [segment(task.elapsedMs === null ? "—" : formatDuration(task.elapsedMs))];
-  const { speed } = task;
-  const hasSpeed = speed !== null && Number.isFinite(speed) && (task.state === "working" || task.state === "done");
-  const rate = [
+  const time = [
     segment(
-      hasSpeed ? `${Math.round(speed)} tok/s${task.state === "done" ? " avg" : ""}` : "—",
-      hasSpeed ? "text" : "dim",
+      task.elapsedMs === null ? "—" : formatDuration(task.elapsedMs, task.state === "working" ? "clock" : "units"),
+      "dim",
     ),
   ];
+  const { speed } = task;
+  const hasSpeed = speed !== null && Number.isFinite(speed) && (task.state === "working" || task.state === "done");
+  const rate = [segment(hasSpeed ? `${Math.round(speed)}tk/s` : "—", hasSpeed ? "lavender" : "dim")];
   return [
-    variant(joinGroups([status, joinGroups([time, rate], " · ")])),
+    variant(joinGroups([status, joinGroups([time, rate], " ")])),
     variant(joinGroups([status, time])),
     variant(status),
   ];
