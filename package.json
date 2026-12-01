@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "A Git-aware pi footer, background task reminders, clickable local file paths, and a shortcut to edit the last prompt",
+  "description": "A Git-aware pi footer, Codex Fast mode, background task reminders, clickable local file paths, and a shortcut to edit the last prompt",
   "keywords": [
     "pi-package"
   ],
@@ -12,7 +12,8 @@
       "./src/footer.ts",
       "./src/notify.ts",
       "./src/file-links.ts",
-      "./src/edit-last.ts"
+      "./src/edit-last.ts",
+      "./src/fast.ts"
     ]
   },
   "files": [

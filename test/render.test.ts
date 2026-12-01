@@ -65,10 +65,17 @@ const contrast = (foreground: string, background: string) => {
 test("wide layout uses consistent separators, provider prefix and compact metrics", () => {
   const data = example();
   assert.deepEqual(textRows(data), [
-    ["atlas │ main │ 3 modified · 1 staged · 2 untracked │ 2 ahead", "[openai-codex] gpt-5.4 [high]"],
+    ["atlas │ main │ 3 modified · 1 staged · 2 untracked │ 2 ahead", "[codex] gpt-5.4 [high]"],
     ["182k▰▰▰▰▰▰▰▰ 500k 36% │ ↑217k ↓12k │ cache 92% │ $0.050", "● working │ 12 42tk/s"],
   ]);
   assert.equal(taskText({ state: "done", elapsedMs: 48000, speed: 56 }), "✓ done │ 48s 56tk/s");
+});
+
+test("the persistent Fast badge stays with the Codex model when the provider prefix collapses", () => {
+  const data = { ...example(), fast: true };
+  assert.equal(textRows(data)[0][1], "[codex]⚡gpt-5.4 [high]");
+  assert.equal(textRows(data, 60)[0][1], "⚡gpt-5.4 [high]");
+  assert.equal(textRows({ ...data, provider: "openai" })[0][1], "[openai] gpt-5.4 [high]");
 });
 
 test("context, model and token totals preserve literal brackets and single spaces", () => {
@@ -147,7 +154,7 @@ test("shrinking width drops provider, then thinking, before clipping the model",
   const data = example();
   data.model = "claude-opus-4-6-with-an-extra-long-model-name";
   const compact = `${data.model} [high]`;
-  assert.equal(textRows(data, 160)[0][1], `[openai-codex] ${compact}`);
+  assert.equal(textRows(data, 160)[0][1], `[codex] ${compact}`);
   assert.equal(textRows(data, 80)[0][1], compact);
   assert.equal(textRows(data, 55)[0][1], data.model);
   assert.match(textRows(data, 40)[0][1], /^claude-opus-4-6.*…$/);

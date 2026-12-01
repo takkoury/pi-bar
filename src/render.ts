@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { parseColor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { CODEX_PROVIDER, FAST_ICON } from "./codex.ts";
 import type { GitSnapshot } from "./git.ts";
 import type { TaskSnapshot, UsageTotals } from "./metrics.ts";
 
@@ -37,6 +38,7 @@ export interface FooterData {
   context: { tokens: number | null; capacity: number };
   provider: string;
   model: string;
+  fast: boolean;
   thinking: string;
   task: TaskSnapshot;
 }
@@ -207,13 +209,16 @@ function gitVariants(data: GitSnapshot): Variants {
 }
 
 function modelVariants(data: FooterData): [Variant, Variant, Variant] {
-  const provider = cleanText(data.provider);
-  const prefix = provider ? `[${provider}] ` : "";
+  const codex = data.provider === CODEX_PROVIDER;
+  const provider = codex ? "codex" : cleanText(data.provider);
+  const fast = codex && data.fast;
+  const prefix = provider ? `[${provider}]${fast ? "" : " "}` : "";
   const model = cleanText(data.model || "no model");
   const thinking = cleanText(data.thinking);
   const level = [segment(" [", "dim"), segment(thinking, thinkingTones.get(thinking) ?? "dim"), segment("]", "dim")];
   const name = segment(model, model === "no model" ? "dim" : "text");
-  return [variant([segment(prefix, "dim"), name, ...level]), variant([name, ...level]), variant([name])];
+  const label = fast ? [segment(FAST_ICON, "amber"), name] : [name];
+  return [variant([segment(prefix, "dim"), ...label, ...level]), variant([...label, ...level]), variant(label)];
 }
 
 function usageVariants(data: FooterData): Variants {

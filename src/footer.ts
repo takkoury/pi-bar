@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
+import { FAST_STATUS } from "./codex.ts";
 import { GitMonitor } from "./git.ts";
 import { sessionUsage, TASK_ENTRY, TaskTracker } from "./metrics.ts";
 import { renderFooter, type FooterData } from "./render.ts";
@@ -107,6 +108,7 @@ export default function registerFooter(pi: ExtensionAPI): void {
               ...getStats(ctx),
               provider: ctx.model?.provider ?? "",
               model: ctx.model?.id ?? "no model",
+              fast: footerData.getExtensionStatuses().has(FAST_STATUS),
               thinking: ctx.thinkingLevel ?? pi.getThinkingLevel(),
               task: snapshot,
             },
