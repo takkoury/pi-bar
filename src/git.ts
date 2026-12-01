@@ -252,8 +252,8 @@ export class GitMonitor {
       this.changed();
       return;
     }
-    // Unusual refspecs must not cause this footer to rewrite local branches or tags.
-    if (/^refs\/(heads|tags)\//.test(target.destination)) {
+    // Only remote-tracking refs are ours to refresh; every other namespace is read-only.
+    if (!target.destination.startsWith("refs/remotes/")) {
       this.snapshot = { ...this.snapshot, remoteState: "stale" };
       this.nextFetch = this.clock() + FETCH_INTERVAL_MS;
       this.changed();

@@ -2,10 +2,14 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { CODEX_PROVIDER, FAST_ICON, FAST_STATUS } from "./codex.ts";
 
 const PREFIX = "/fast ";
+// The editable user queue carries only text. A Markdown definition distinguishes
+// our submissions from literal /fast text and survives dequeuing followed by /reload.
+const queueStamp = (ctx: ExtensionContext) => `\n\n[pi-bar-fast-${ctx.sessionManager.getSessionId()}]: <>`;
 
 export default function registerFast(pi: ExtensionAPI): void {
   let enabled = false;
   let fastForPrompt = false;
+  let firstUserInTurn = true;
 
   const updateStatus = (ctx: ExtensionContext) => {
     if (ctx.hasUI)
@@ -31,7 +35,10 @@ export default function registerFast(pi: ExtensionAPI): void {
   pi.registerCommand("fast", {
     description: "Codex Fast: /fast <prompt> once, or /fast on|off (F3) for subsequent requests",
     handler: async (args, ctx) => {
-      const action = args.trim();
+      // A dequeued follow-up may have been restored to the editor and edited.
+      const stamp = queueStamp(ctx);
+      const prompt = args.replaceAll(stamp, "");
+      const action = prompt.trim();
       if (action === "off") return setEnabled(ctx, false);
       if (!supportsFast(ctx)) return;
       if (action === "on") return setEnabled(ctx, true);
@@ -39,24 +46,27 @@ export default function registerFast(pi: ExtensionAPI): void {
         ctx.ui.notify("/fast <prompt> | /fast on | /fast off", "info");
         return;
       }
-      // Keep the prefix on the queued user message, not in a pending flag: removing
-      // a follow-up or failing auth must never accelerate an unrelated prompt.
-      pi.sendUserMessage(PREFIX + args, { deliverAs: "followUp", expandPromptTemplates: false });
+      pi.sendUserMessage(PREFIX + prompt + stamp, { deliverAs: "followUp", expandPromptTemplates: false });
     },
   });
 
+  pi.on("turn_start", () => {
+    firstUserInTurn = true;
+  });
   pi.on("message_end", ({ message }, ctx) => {
     if (message.role !== "user") return;
-    fastForPrompt = false;
-    if (ctx.model?.provider !== CODEX_PROVIDER) return;
-    // Pi delivers user messages (including steering/follow-ups) before building
-    // their request. Strip the command before persistence and provider serialization.
     const { content } = message;
     const first = typeof content === "string" ? content : content[0];
-    const text = typeof first === "string" ? first : first?.type === "text" ? first.text : undefined;
-    if (!text?.startsWith(PREFIX)) return;
-    fastForPrompt = true;
-    const prompt = text.slice(PREFIX.length);
+    const text = typeof first === "string" ? first : first?.type === "text" ? first.text : "";
+    const stamp = queueStamp(ctx);
+    const stamped = text.includes(stamp);
+    const owned = stamped && text.startsWith(PREFIX);
+    // No new user message: tool turns/retries retain the previous tier. With
+    // followUpMode=all, one ordinary prompt makes the whole batch ordinary.
+    fastForPrompt = (firstUserInTurn || fastForPrompt) && owned && ctx.model?.provider === CODEX_PROVIDER;
+    firstUserInTurn = false;
+    if (!stamped) return;
+    const prompt = (owned ? text.slice(PREFIX.length) : text).replaceAll(stamp, "");
     return {
       message: {
         ...message,

@@ -16,6 +16,7 @@ function harness() {
   const ctx = {
     model,
     hasUI: true,
+    sessionManager: { getSessionId: () => "test-session" },
     ui: {
       setStatus(key: string, status?: string) {
         if (status === undefined) statuses.delete(key);
@@ -62,6 +63,7 @@ function harness() {
 test("one-shot follows delivery, not submission or a single tool turn, and never sets the status", async () => {
   const h = harness();
   const prompt = "on second thought\n  explain these tests";
+  h.emit("turn_start");
   await h.send(prompt);
   assert.equal(h.request(), undefined);
   assert.equal(h.statuses.size, 0);
@@ -73,15 +75,72 @@ test("one-shot follows delivery, not submission or a single tool turn, and never
   const expected = { ...payload, service_tier: "priority" };
   assert.deepEqual(h.request(payload), expected);
   h.emit("message_end", { message: { role: "toolResult" } });
+  h.emit("turn_start");
   assert.deepEqual(h.request(payload), expected);
   assert.equal(h.statuses.size, 0);
   // A normal follow-up may be delivered before agent_settled, even with identical text.
+  h.emit("turn_start");
   h.user(prompt);
   assert.equal(h.request(payload), undefined);
   await h.send(prompt);
+  h.emit("turn_start");
   h.user(h.queue.shift());
   h.emit("agent_settled", { aborted: true });
   assert.equal(h.request(payload), undefined);
+});
+
+test("literal command text never claims a queued or cancelled one-shot", async () => {
+  const h = harness();
+  await h.send("same text");
+  h.emit("turn_start");
+  assert.equal(h.user("/fast same text"), undefined);
+  assert.equal(h.request(), undefined);
+  h.queue.shift(); // Removed before delivery.
+  h.emit("turn_start");
+  assert.equal(h.user("/fast same text"), undefined);
+  assert.equal(h.request(), undefined);
+});
+
+test("a follow-up restored to the editor can be edited and resubmitted after reload", async () => {
+  const first = harness();
+  await first.send("explain the first file");
+  const draft = first.queue.shift()!;
+  assert.ok(draft.startsWith("/fast "));
+  first.emit("session_shutdown");
+  const next = harness();
+  await next.send(draft.slice("/fast ".length).replace("first file", "second file"));
+  next.emit("turn_start");
+  assert.deepEqual(next.user(next.queue.shift()), { message: { role: "user", content: "explain the second file" } });
+  assert.deepEqual(next.request(), { model: next.model.id, service_tier: "priority" });
+});
+
+test("a queued one-shot delivered on another provider is persisted as plain user text", async () => {
+  const h = harness();
+  await h.send("first line\n  second line");
+  h.model.provider = "openai";
+  h.emit("turn_start");
+  assert.deepEqual(h.user(h.queue.shift()), { message: { role: "user", content: "first line\n  second line" } });
+  assert.equal(h.request(), undefined);
+});
+
+test("merged follow-ups get priority only when every user prompt opts in, independent of order", async () => {
+  const h = harness();
+  for (const batch of [
+    [true, false],
+    [false, true],
+    [true, true],
+    [false, false],
+  ]) {
+    h.emit("turn_start");
+    for (const fast of batch) {
+      if (fast) await h.send("same text");
+      h.user(fast ? h.queue.shift() : "same text");
+    }
+    const expected = batch.every(Boolean) ? { model: h.model.id, service_tier: "priority" } : undefined;
+    assert.deepEqual(h.request(), expected);
+    h.emit("turn_start"); // No new user messages during tool continuation.
+    assert.deepEqual(h.request(), expected);
+  }
 });
 
 test("command and F3 share the session switch; one-shot does not turn it off", async () => {

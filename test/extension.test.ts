@@ -19,13 +19,44 @@ const ENABLE_FOCUS = "\x1b[?1004h";
 const DISABLE_FOCUS = "\x1b[?1004l";
 const BELL = "\x07";
 
-function harness(
-  t: TestContext,
-  mode: ExtensionContext["mode"] = "tui",
-  extensions = [registerFooter, registerNotify],
-) {
+// Only command/event dispatch is shared. Each feature installs its own host surfaces.
+function testSession(t: TestContext, mode: ExtensionContext["mode"] = "tui") {
   const handlers = new Map<string, Handler[]>();
   const notifications: string[] = [];
+  const commands = new Map<string, Command>();
+  const pi = {
+    on(name: string, handler: Handler) {
+      handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+    },
+    registerCommand(name: string, options: { handler: Command }) {
+      assert.ok(!commands.has(name));
+      commands.set(name, options.handler);
+    },
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    mode,
+    hasUI: mode === "tui" || mode === "rpc",
+    ui: { notify: (message: string) => notifications.push(message) },
+  } as unknown as ExtensionCommandContext;
+  const emit = async (name: string, event = {}) => {
+    for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
+  };
+  t.after(() => emit("session_shutdown"));
+  return {
+    pi,
+    ctx,
+    commands,
+    notifications,
+    emit,
+    run: async (args: string, name = "footer") => {
+      const command = commands.get(name);
+      assert.ok(command, `/${name} must be registered`);
+      await command(args, ctx);
+    },
+  };
+}
+
+function notifyHarness(t: TestContext, session = testSession(t)) {
   const terminalWrites: string[] = [];
   const write = process.stdout.write.bind(process.stdout);
   t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
@@ -36,8 +67,23 @@ function harness(
     return write(...args);
   });
   const terminalHandlers = new Set<TerminalInputHandler>();
-  const cwd = mkdtempSync(join(tmpdir(), "pi-bar-extension-"));
-  const commands = new Map<string, Command>();
+  session.ctx.ui.onTerminalInput = (handler) => {
+    terminalHandlers.add(handler);
+    return () => terminalHandlers.delete(handler);
+  };
+  registerNotify(session.pi);
+  return {
+    ...session,
+    terminalWrites,
+    terminalHandlers,
+    bells: () => terminalWrites.filter((data) => data === BELL).length,
+  };
+}
+
+function footerHarness(t: TestContext, session = testSession(t)) {
+  const { ctx, pi } = session;
+  const cwd = mkdtempSync(join(tmpdir(), "pi-bar-footer-"));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   let footer: ReturnType<FooterFactory> | undefined;
   let renders = 0;
   let subscriptions = 0;
@@ -45,22 +91,11 @@ function harness(
   const entries = [entry({ type: "message", message: assistant() })];
   let contextTokens: number | null = 182000;
   let sessionId = "test";
-  const pi = {
-    on(name: string, handler: Handler) {
-      handlers.set(name, [...(handlers.get(name) ?? []), handler]);
-    },
-    registerCommand(name: string, options: { handler: Command }) {
-      assert.ok(!commands.has(name));
-      commands.set(name, options.handler);
-    },
-    getThinkingLevel: () => "high",
-    appendEntry(customType: string, data: unknown) {
-      entries.push(entry({ type: "custom", customType, data }));
-    },
-  } as unknown as ExtensionAPI;
-  const ctx = {
-    mode,
-    hasUI: mode === "tui" || mode === "rpc",
+  pi.getThinkingLevel = () => "high";
+  pi.appendEntry = (customType, data) => {
+    entries.push(entry({ type: "custom", customType, data }));
+  };
+  Object.assign(ctx, {
     cwd,
     model: { provider: "openai", id: "gpt-test", contextWindow: 500000 },
     thinkingLevel: "high",
@@ -78,61 +113,36 @@ function harness(
       getLeafId: () => entries.at(-1)?.id ?? null,
       getSessionId: () => sessionId,
     },
-    ui: {
-      theme: { appearance: "dark", style: (text: string) => text },
-      notify(message: string) {
-        notifications.push(message);
-      },
-      onTerminalInput(handler: TerminalInputHandler) {
-        terminalHandlers.add(handler);
-        return () => terminalHandlers.delete(handler);
-      },
-      setFooter(factory: FooterFactory | undefined) {
-        footer?.dispose?.();
-        footer = factory?.(
-          {
-            requestRender() {
-              renders++;
-            },
-          } as Parameters<FooterFactory>[0],
-          ctx.ui.theme,
-          {
-            getGitBranch: () => null,
-            getAvailableProviderCount: () => 1,
-            getExtensionStatuses: () => new Map(),
-            onBranchChange: () => {
-              subscriptions++;
-              return () => {
-                subscriptions--;
-              };
-            },
-          },
-        );
-      },
-    },
-  } as unknown as ExtensionCommandContext;
-  const emit = async (name: string, event = {}) => {
-    for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
-  };
-  t.after(async () => {
-    await emit("session_shutdown");
-    await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  for (const register of extensions) register(pi);
-  return {
-    commands,
-    ctx,
-    entries,
-    notifications,
-    terminalWrites,
-    terminalHandlers,
-    bells: () => terminalWrites.filter((data) => data === BELL).length,
-    emit,
-    run: async (args: string, name = "footer") => {
-      const command = commands.get(name);
-      assert.ok(command, `/${name} must be registered`);
-      await command(args, ctx);
+  Object.assign(ctx.ui, {
+    theme: { appearance: "dark", style: (text: string) => text },
+    setFooter(factory: FooterFactory | undefined) {
+      footer?.dispose?.();
+      footer = factory?.(
+        {
+          requestRender() {
+            renders++;
+          },
+        } as Parameters<FooterFactory>[0],
+        ctx.ui.theme,
+        {
+          getGitBranch: () => null,
+          getAvailableProviderCount: () => 1,
+          getExtensionStatuses: () => new Map(),
+          onBranchChange: () => {
+            subscriptions++;
+            return () => {
+              subscriptions--;
+            };
+          },
+        },
+      );
     },
+  });
+  registerFooter(pi);
+  return {
+    ...session,
+    entries,
     rows: () => footer?.render(160).map(stripVTControlCharacters),
     state: () => ({ renders, subscriptions, statsReads, footer }),
     setTokens: (tokens: number | null) => {
@@ -145,7 +155,7 @@ function harness(
 }
 
 test("extension lifecycle: continuation, final result, abort/error, model/thinking and compaction", async (t) => {
-  const h = harness(t);
+  const h = footerHarness(t);
   await h.emit("session_start");
   assert.equal(h.state().subscriptions, 1);
   assert.match(h.rows()![1], /○ idle/);
@@ -195,30 +205,27 @@ test("extension lifecycle: continuation, final result, abort/error, model/thinki
 
 test("footer and notify can each be loaded on their own", async (t) => {
   await t.test("footer only", async (subtest) => {
-    const h = harness(subtest, "tui", [registerFooter]);
+    const h = footerHarness(subtest);
     await h.emit("session_start");
     assert.deepEqual([...h.commands.keys()], ["footer"]);
     assert.equal(h.rows()?.length, 2);
-    assert.equal(h.terminalHandlers.size, 0);
-    assert.deepEqual(h.terminalWrites, []);
+    assert.equal(h.ctx.ui.onTerminalInput, undefined);
   });
 
   await t.test("notify only", async (subtest) => {
-    const h = harness(subtest, "tui", [registerNotify]);
+    const h = notifyHarness(subtest);
     await h.emit("session_start");
     assert.deepEqual([...h.commands.keys()], ["notify"]);
-    assert.equal(h.state().footer, undefined);
+    assert.equal(h.ctx.ui.setFooter, undefined);
     await h.emit("agent_start");
     process.stdin.emit("data", "\x1b[O");
     await h.emit("agent_settled", { aborted: false });
     assert.equal(h.bells(), 1);
-    assert.equal(h.entries.length, 1);
   });
 });
 
-test("only /footer and /notify are registered; unknown footer arguments do not change its state", async (t) => {
-  const h = harness(t);
-  assert.deepEqual([...h.commands.keys()].sort(), ["footer", "notify"]);
+test("unknown footer arguments do not change its state", async (t) => {
+  const h = footerHarness(t);
   await h.emit("session_start");
   for (const enabled of [true, false]) {
     if (!enabled) await h.run("off");
@@ -236,26 +243,27 @@ test("print, JSON and RPC modes never install footer, watch focus, poll Git or p
   const stdinListeners = process.stdin.listenerCount("data");
   for (const mode of ["print", "json", "rpc"] as const) {
     await t.test(mode, async (subtest) => {
-      const h = harness(subtest, mode);
-      await h.emit("session_start");
-      await h.emit("before_agent_start");
-      await h.emit("agent_start");
-      await h.emit("turn_start");
-      await h.emit("message_end", { message: assistant() });
-      await h.emit("agent_settled", { aborted: false });
-      await h.run("on");
-      await h.run("on", "notify");
-      assert.equal(h.state().footer, undefined);
-      assert.equal(h.entries.length, 1);
-      assert.equal(h.terminalHandlers.size, 0);
-      assert.deepEqual(h.terminalWrites, []);
+      for (const [name, register] of [
+        ["footer", registerFooter],
+        ["notify", registerNotify],
+      ] as const) {
+        const h = testSession(subtest, mode); // No footer, terminal, or persistence APIs available.
+        register(h.pi);
+        await h.emit("session_start");
+        await h.emit("before_agent_start");
+        await h.emit("agent_start");
+        await h.emit("turn_start");
+        await h.emit("message_end", { message: assistant() });
+        await h.emit("agent_settled", { aborted: false });
+        await h.run("on", name);
+      }
       assert.equal(process.stdin.listenerCount("data"), stdinListeners);
     });
   }
 });
 
 test("rings once for background task completion, only at final settlement", async (t) => {
-  const h = harness(t);
+  const h = notifyHarness(t);
   await h.emit("session_start");
   await h.emit("agent_start");
   // Pi's input pipeline may receive a split focus report, or swallow it in fullscreen.
@@ -283,7 +291,7 @@ test("rings once for background task completion, only at final settlement", asyn
 });
 
 test("unknown or restored focus is silent, and bracketed paste does not change focus", async (t) => {
-  const h = harness(t);
+  const h = notifyHarness(t);
   await h.emit("session_start");
   await h.emit("agent_start");
   await h.emit("agent_settled", { aborted: false });
@@ -295,9 +303,8 @@ test("unknown or restored focus is silent, and bracketed paste does not change f
 });
 
 test("/notify toggles only reminders and ignores invalid arguments", async (t) => {
-  const h = harness(t);
+  const h = notifyHarness(t);
   await h.emit("session_start");
-  const footer = h.state().footer;
   process.stdin.emit("data", "\x1b[O");
 
   for (const [args, expected] of [
@@ -315,13 +322,12 @@ test("/notify toggles only reminders and ignores invalid arguments", async (t) =
     await h.emit("agent_start");
     await h.emit("agent_settled", { aborted: false });
     assert.equal(h.bells(), expected, `unexpected bell count for /notify ${args}`);
-    assert.equal(h.state().footer, footer);
-    assert.equal(h.state().subscriptions, 1);
   }
 });
 
 test("notify stays active with the footer disabled or replaced, and cleans up at shutdown", async (t) => {
-  const h = harness(t);
+  const session = testSession(t);
+  const h = { ...footerHarness(t, session), ...notifyHarness(t, session) };
   const stdinListeners = process.stdin.listenerCount("data");
   await h.emit("session_start");
   assert.deepEqual(h.terminalWrites, [ENABLE_FOCUS]);
@@ -358,7 +364,7 @@ test("notify stays active with the footer disabled or replaced, and cleans up at
 });
 
 test("disposal, /footer off, and shutdown leave another extension's replacement footer intact", async (t) => {
-  const h = harness(t);
+  const h = footerHarness(t);
   await h.emit("session_start");
   const component = h.state().footer!;
   h.ctx.ui.setFooter(() => ({ render: () => ["replacement"], invalidate() {} }));
@@ -374,7 +380,7 @@ test("disposal, /footer off, and shutdown leave another extension's replacement 
 });
 
 test("on is idempotent; old footer disposal cannot detach a new installation", async (t) => {
-  const h = harness(t);
+  const h = footerHarness(t);
   await h.emit("session_start");
   const original = h.state().footer!;
   await h.run(" on ");
@@ -396,7 +402,7 @@ test("on is idempotent; old footer disposal cannot detach a new installation", a
 });
 
 test("statistics cache avoids rescanning history until its inputs change", async (t) => {
-  const h = harness(t);
+  const h = footerHarness(t);
   await h.emit("session_start");
   h.rows();
   h.rows();
@@ -423,7 +429,7 @@ test("statistics cache avoids rescanning history until its inputs change", async
 });
 
 test("model label follows provider changes and handles no selected model", async (t) => {
-  const h = harness(t);
+  const h = footerHarness(t);
   await h.emit("session_start");
   assert.match(h.rows()![0], /\[openai\] gpt-test \[high\]/);
 
@@ -438,7 +444,7 @@ test("model label follows provider changes and handles no selected model", async
 });
 
 test("tree navigation restores task state and duplicate settlement does not persist twice", async (t) => {
-  const h = harness(t);
+  const h = footerHarness(t);
   await h.emit("session_start");
   await h.emit("before_agent_start");
   await h.emit("message_end", { message: assistant({ durationMs: 2000 }) });

@@ -353,8 +353,8 @@ test("ordinary branches beginning with detached@ still resolve and fetch their u
   }
 });
 
-test("unsafe upstream destinations never overwrite local branches or tags", async () => {
-  for (const destination of ["refs/heads/main", "refs/tags/v1"]) {
+test("only remote-tracking destinations are writable; other upstreams keep cached counts", async () => {
+  for (const destination of ["refs/heads/main", "refs/tags/v1", "refs/notes/review", "refs/remotes-backup/review"]) {
     let fetches = 0;
     const monitor = new GitMonitor("/repo", () => {}, {
       runner: repositoryRunner({
@@ -369,6 +369,8 @@ test("unsafe upstream destinations never overwrite local branches or tags", asyn
       await monitor.refresh();
       assert.equal(fetches, 0);
       assert.equal(monitor.snapshot.remoteState, "stale");
+      assert.equal(monitor.snapshot.ahead, 2);
+      assert.equal(monitor.snapshot.behind, 4);
     } finally {
       await monitor.dispose();
     }

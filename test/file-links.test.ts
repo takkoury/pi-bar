@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -26,6 +27,26 @@ test("local files resolve against the session cwd; only the displayed label incl
     `- **[README.md](<${href("README.md")}>)**，[LICENSE](<${href("LICENSE")}>)。\r\n- [src/foo.ts:12:3](<${href("src/foo.ts")}>)` +
       `, [\`${absolute}\`](<${href("src/foo.ts")}>)\n\nfoo.ts src missing.md`,
   );
+});
+
+test("bare prose performs no file probes; explicit paths and quoted extensionless names still work", (t) => {
+  const { cwd, href } = project(t);
+  writeFileSync(join(cwd, "tool"), "");
+  const stat = t.mock.method(fs, "statSync");
+  syncBuiltinESMExports();
+  try {
+    const prose = "These are eight distinct ordinary words without paths. 这里没有路径。";
+    assert.equal(linkLocalFiles(prose, cwd), prose);
+    assert.equal(stat.mock.callCount(), 0);
+    assert.equal(
+      linkLocalFiles("tool `tool` LICENSE:2 LICENSE:2", cwd),
+      `tool [\`tool\`](<${href("tool")}>) [LICENSE:2](<${href("LICENSE")}>) [LICENSE:2](<${href("LICENSE")}>)`,
+    );
+    assert.equal(stat.mock.callCount(), 2);
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("protects links, images, definitions, remote paths and code blocks from nested links", (t) => {

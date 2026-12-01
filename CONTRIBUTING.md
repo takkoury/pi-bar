@@ -4,7 +4,7 @@
 
 ## 准备环境
 
-需要 Git、Node.js 22.18 或更新版本，以及目标版本的 pi。目前主要验证环境是 Windows、Node.js 24、pi 1.5.2。
+需要 Git 和目标版本的 Pi。包自身的 Node.js 下限是 22.18；运行和测试还须满足宿主要求（Pi 1.7.0 为 22.19+）。已验证组合：Windows、Node.js 24.19、Pi 1.7.0。
 
 先安装锁定版本的开发工具：
 
@@ -52,34 +52,9 @@ pi -ne -e .
 
 测试本地版本时，不要同时加载已安装的 GitHub 版本或其他替换状态栏的扩展，以免互相覆盖。没有编译步骤，也不需要生成 `dist/`。
 
-## 目录与职责
+## 模块边界
 
-保持小而直接的目录结构；不为单个函数增加一层目录或转发模块。
-
-| 路径                       | 职责                                                                |
-| -------------------------- | ------------------------------------------------------------------- |
-| `src/footer.ts`            | 状态栏扩展入口；管理 `/footer`、用量缓存和状态栏资源                |
-| `src/notify.ts`            | 提醒扩展入口；管理 `/notify`、终端焦点和任务结束事件                |
-| `src/file-links.ts`        | 文件链接扩展入口；仅转换助手回复的 Markdown 显示，不替换工具渲染器  |
-| `src/edit-last.ts`         | `F2` 取回当前分支上一条提问；通过 Pi 命令上下文导航并回填编辑器     |
-| `src/fast.ts`              | 管理 Codex Fast 的单次提问、会话开关、请求档位和状态标记            |
-| `src/codex.ts`             | Fast 扩展与状态栏共用的服务商 ID、状态键和图标                      |
-| `src/git.ts`               | Git 状态解析、轮询、upstream 比较和后台 fetch 策略                  |
-| `src/git-process.ts`       | Git 进程执行、超时、取消和输出限额                                  |
-| `src/metrics.ts`           | 会话用量汇总、任务计时、吞吐速度和历史记录恢复                      |
-| `src/render.ts`            | 文本格式、配色、Cells 进度条和双行宽度适配；不执行 Git 或启动计时器 |
-| `test/extension.test.ts`   | 命令、事件、状态栏生命周期和后台提醒                                |
-| `test/git.test.ts`         | Git 解析与监控；模拟时钟和命令，以及临时真实仓库验证                |
-| `test/git-process.test.ts` | 进程树终止、取消、无效目录和输出限额                                |
-| `test/metrics.test.ts`     | 用量计算、任务状态和恢复校验                                        |
-| `test/render.test.ts`      | 文本、宽度限制、颜色和参考背景对比度                                |
-| `test/file-links.test.ts`  | 文件解析、Markdown 保护和终端链接渲染                               |
-| `test/edit-last.test.ts`   | 快捷键分派、分支选择及草稿保护                                      |
-| `test/fast.test.ts`        | 验证单次与持续 Fast 的请求范围、F3 和服务商切换                     |
-| `test/fixtures.ts`         | 测试用消息、会话记录和状态栏数据                                    |
-| `assets/`                  | README 使用的实际截图                                               |
-
-模块之间传递快照数据。`GitMonitor` 接受命令执行器和时钟，`TaskTracker` 接受时钟，方便测试不同结果和时间变化；不需要为没有变化的逻辑再增加抽象层。
+入口清单以 `package.json` 的 `pi.extensions` 为准。状态栏入口连接 Pi 事件和组件生命周期：`GitMonitor` 决定何时刷新哪个上游，`runGit` 限制子进程资源，`TaskTracker` 负责计时；`renderFooter` 只消费快照，不访问文件系统或启动后台任务。测试 Git 和计时策略时注入执行器或时钟。
 
 ## 修改约定
 
@@ -88,7 +63,7 @@ pi -ne -e .
 - **命令**：`/footer [on|off]` 只控制自定义状态栏，`/notify [on|off]` 只控制后台提醒，无参数时切换。重复开启不能创建重复订阅或计时器；关闭自定义状态栏后恢复 pi 默认状态栏。
 - **统计**：累计用量来自整个会话，上下文占用来自 pi；无法确定时显示未知值，不猜测。任务耗时包含工具执行，吞吐速度不包含工具执行。
 - **任务结束**：以 `agent_settled` 为准，不用 `agent_end` 提前结束计时。历史任务数据的记录标识是 `pi-bar:task:v1`，改变存储格式前考虑旧记录兼容。
-- **Git 安全**：只 fetch 当前 upstream，不自动 pull、push、prune 或覆盖本地分支与标签。保留超时、输出限额、失败退避和非交互认证。
+- **Git 安全**：只 fetch 当前 upstream，且目标必须在 `refs/remotes/` 下。对本地上游和其他命名空间只读，不自动 pull、push 或 prune。保留超时、输出限额、失败退避和非交互认证。
 - **资源清理**：计时器、分支订阅和 Git 命令随状态栏实例清理，旧实例不能影响替代它的新实例。后台提醒的焦点监听随交互会话建立和清理，与状态栏的安装、替换无关。
 - **运行模式**：仅在 TUI 中安装状态栏和启动后台工作，不影响 print、JSON 或 RPC 模式。
 - **配置**：保留 `PI_OFFLINE` 禁止后台 fetch 的行为，以及 `PI_STATUSLINE_NO_ANIMATION=1` 关闭动画的兼容名称。不要提交个人 `.pi/` 配置或改变用户终端背景。

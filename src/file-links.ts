@@ -7,6 +7,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, Marked, type Token, type Tokens } from "@earendil-works/pi-tui";
 
 const markdown = new Marked();
+const bareFilenames = new Set(["LICENSE", "LICENCE", "README", "Makefile", "Dockerfile", "CHANGELOG", "COPYING"]);
 
 type ToHref = (absolute: string) => string | undefined;
 const nativeHref: ToHref = (path) => pathToFileURL(path).href;
@@ -82,6 +83,8 @@ export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nat
         // Take complete words, not a filename-looking substring of a URL or path.
         return raw.replace(/[^\s,;!?()"'`<>|，。；：！？、（）“”‘’]+/gu, (word) => {
           const path = word.replace(/[.:]+$/, "");
+          // Bare prose isn't a filesystem query. Backticks and explicit links remain unrestricted.
+          if (!/[.\\/]/.test(path) && !bareFilenames.has(path.split(":", 1)[0])) return word;
           if (!/^(?:[a-z]:[\\/])?[\p{L}\p{M}\p{N}_.~+@/\\-]+(?::\d+(?::\d+)?)?$/iu.test(path)) return word;
           return link(path, path) + word.slice(path.length);
         });
