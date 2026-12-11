@@ -4,20 +4,34 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { FAST_STATUS } from "../src/codex.ts";
 import registerFast from "../src/fast.ts";
 
-function harness() {
+function harness(mode: "idle" | "streaming" | "compacting" = "idle") {
   type Handler = (event: unknown, ctx: ExtensionCommandContext) => unknown;
   const handlers = new Map<string, Handler>();
   const notices: string[] = [];
   const statuses = new Map<string, string>();
   const queue: string[] = [];
+  const input = new Set<() => void>();
+  const editor = { text: "", writes: 0 };
   let command: Parameters<ExtensionAPI["registerCommand"]>[1];
   let shortcut: Parameters<ExtensionAPI["registerShortcut"]>[1];
   const model = { provider: "openai-codex", id: "test-model" };
   const ctx = {
+    mode: "tui",
     model,
     hasUI: true,
+    isIdle: () => mode === "idle",
+    hasPendingMessages: () => queue.length > 0,
     sessionManager: { getSessionId: () => "test-session" },
     ui: {
+      onTerminalInput(handler: () => void) {
+        input.add(handler);
+        return () => input.delete(handler);
+      },
+      getEditorText: () => editor.text,
+      setEditorText(text: string) {
+        editor.text = text;
+        editor.writes++;
+      },
       setStatus(key: string, status?: string) {
         if (status === undefined) statuses.delete(key);
         else statuses.set(key, status);
@@ -42,6 +56,13 @@ function harness() {
       assert.equal(typeof content, "string");
       assert.equal(options?.deliverAs, "followUp");
       assert.equal(options?.expandPromptTemplates, false);
+      // Pi rejects prompts during manual compaction before dispatching input.
+      if (mode === "compacting") return;
+      emit("input", {
+        source: "extension",
+        streamingBehavior: mode === "streaming" ? options.deliverAs : undefined,
+        text: content,
+      });
       queue.push(content as string);
     },
   };
@@ -52,6 +73,8 @@ function harness() {
     queue,
     notices,
     statuses,
+    editor,
+    input,
     emit,
     send: (args: string) => command.handler(args, ctx),
     press: () => shortcut.handler(ctx),
@@ -59,6 +82,64 @@ function harness() {
     request: (payload: unknown = { model: model.id }) => emit("before_provider_request", { payload }),
   };
 }
+
+test("taking queued prompts back into the editor removes only the Fast stamps and preserves the draft", async () => {
+  const h = harness("streaming");
+  await h.send("first\n  detail");
+  await h.send("second");
+  assert.equal(h.input.size, 1);
+  h.editor.text = "my draft";
+  for (const handle of h.input) handle();
+  await Promise.resolve();
+  assert.equal(h.editor.writes, 0);
+
+  // Pi restores the entire queue synchronously after notifying terminal input listeners.
+  for (const handle of h.input) handle();
+  h.editor.text = [...h.queue.splice(0), h.editor.text].join("\n\n");
+  await Promise.resolve();
+  assert.equal(h.editor.text, "/fast first\n  detail\n\n/fast second\n\nmy draft");
+  assert.equal(h.editor.writes, 1);
+  h.emit("agent_settled", { aborted: true });
+  assert.equal(h.input.size, 0);
+});
+
+test("a pending draft cleanup cannot touch an editor after shutdown", async () => {
+  const h = harness("streaming");
+  await h.send("queued");
+  for (const handle of h.input) handle();
+  const original = h.queue.shift()!;
+  h.editor.text = original;
+  h.emit("session_shutdown");
+  await Promise.resolve();
+  assert.equal(h.input.size, 0);
+  assert.equal(h.editor.writes, 0);
+  assert.equal(h.editor.text, original);
+});
+
+test("asynchronous tree navigation restores the queue after the input handler has run", async () => {
+  const h = harness("streaming");
+  await h.send("queued");
+  for (const handle of h.input) handle();
+  await Promise.resolve(); // Pi awaits the summary choice before restoring and aborting.
+  h.editor.text = h.queue.shift()! + "\n\nmy draft";
+  h.emit("agent_settled", { aborted: true });
+  assert.equal(h.editor.text, "/fast queued\n\nmy draft");
+  assert.equal(h.editor.writes, 1);
+  assert.equal(h.input.size, 0);
+});
+
+test("an idle prompt or a submission rejected before the input hook starts no listener", async () => {
+  const idle = harness();
+  await idle.send("ordinary startup");
+  assert.equal(idle.input.size, 0);
+
+  const busy = harness("compacting");
+  await busy.send("rejected");
+  assert.equal(busy.queue.length, 0);
+  busy.emit("input", { source: "interactive", streamingBehavior: "followUp", text: "/fast example" });
+  busy.emit("input", { source: "extension", streamingBehavior: "followUp", text: "other extension" });
+  assert.equal(busy.input.size, 0);
+});
 
 test("one-shot follows delivery, not submission or a single tool turn, and never sets the status", async () => {
   const h = harness();

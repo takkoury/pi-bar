@@ -3,8 +3,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { CODEX_PROVIDER, FAST_ICON, FAST_STATUS } from "./codex.ts";
 
 const FAST_PREFIX = "/fast ";
-// The editable user queue carries only text. A Markdown definition distinguishes
-// our submissions from literal /fast text and survives dequeuing followed by /reload.
+// The editable user queue carries only text. A session-specific Markdown definition
+// distinguishes our submissions from literal /fast text sent by another extension.
 const queueStamp = (ctx: ExtensionContext) => `\n\n[pi-bar-fast-${ctx.sessionManager.getSessionId()}]: <>`;
 
 function decodeQueuedPrompt(message: UserMessage, stamp: string): { fast: boolean; message: UserMessage } | undefined {
@@ -35,6 +35,37 @@ export default function registerFast(pi: ExtensionAPI): void {
   let sessionFast = false;
   let oneShotFast = false;
   let firstUserInTurn = true;
+  let queueWatch: { cleanDraft(): void; unsubscribe(): void } | undefined;
+
+  // Wait for Pi's input hook. A busy session can also be compacting and reject the prompt.
+  pi.on("input", ({ source, streamingBehavior, text }, ctx) => {
+    if (queueWatch || ctx.mode !== "tui" || source !== "extension" || streamingBehavior !== "followUp") return;
+    const stamp = queueStamp(ctx);
+    if (!text.startsWith(FAST_PREFIX) || !text.includes(stamp)) return;
+
+    const cleanDraft = () => {
+      if (ctx.hasPendingMessages()) return;
+      const draft = ctx.ui.getEditorText();
+      if (draft.includes(stamp)) ctx.ui.setEditorText(draft.replaceAll(stamp, ""));
+    };
+    // Pi handles Esc and the configured dequeue shortcut after terminal listeners.
+    const unsubscribe = ctx.ui.onTerminalInput((): undefined => {
+      if (!ctx.hasPendingMessages()) return;
+      queueMicrotask(() => {
+        if (queueWatch?.cleanDraft === cleanDraft) cleanDraft();
+      });
+    });
+    queueWatch = { cleanDraft, unsubscribe };
+  });
+
+  function clearOneShot(aborted = false) {
+    oneShotFast = false;
+    const watch = queueWatch;
+    queueWatch = undefined;
+    watch?.unsubscribe();
+    // Tree navigation can restore queued prompts after an asynchronous dialog.
+    if (aborted) watch?.cleanDraft();
+  }
 
   const updateStatus = (ctx: ExtensionContext) => {
     if (!ctx.hasUI) return;
@@ -90,13 +121,11 @@ export default function registerFast(pi: ExtensionAPI): void {
     if (!payload || typeof payload !== "object" || !("model" in payload) || payload.model !== ctx.model.id) return;
     return { ...payload, service_tier: "priority" };
   });
-  pi.on("agent_settled", () => {
-    oneShotFast = false;
-  });
+  pi.on("agent_settled", ({ aborted }) => clearOneShot(aborted));
   pi.on("model_select", (_event, ctx) => updateStatus(ctx));
   pi.on("session_shutdown", (_event, ctx) => {
     sessionFast = false;
-    oneShotFast = false;
+    clearOneShot();
     updateStatus(ctx);
   });
 }

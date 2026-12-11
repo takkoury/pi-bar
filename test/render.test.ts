@@ -6,14 +6,20 @@ import { parseColor, styleText, visibleWidth } from "@earendil-works/pi-tui";
 import { formatDuration, formatNumber, renderFooter, type FooterData } from "../src/render.ts";
 import { example } from "./fixtures.ts";
 
-const theme = (appearance: "dark" | "light") =>
+const theme = (appearance: "dark" | "light", mode: "truecolor" | "256color" = "truecolor") =>
   ({
     appearance,
+    getColorMode: () => mode,
     style: (text: string, options: Parameters<Theme["style"]>[1]) =>
-      styleText(text, options as Parameters<typeof styleText>[1], "truecolor"),
+      styleText(text, options as Parameters<typeof styleText>[1], mode),
   }) as Theme;
 
-const splitRow = (row: string) => stripVTControlCharacters(row).split(/ {4,}/);
+function splitRow(row: string) {
+  // Split only the first gap. A pending throughput field also has leading padding.
+  const text = stripVTControlCharacters(row);
+  const gap = / {4,}/.exec(text);
+  return gap ? [text.slice(0, gap.index), text.slice(gap.index + gap[0].length)] : [text];
+}
 const textRows = (data: FooterData, columns = 160) => renderFooter(data, columns, theme("dark")).map(splitRow);
 const taskText = (task: FooterData["task"]) => textRows({ ...example(), task })[1][1];
 
@@ -21,8 +27,9 @@ const palettes = {
   dark: {
     background: "#1c1e22",
     text: "#e5e8ee",
+    value: "#b4bfce",
     dim: "#9aa6b5",
-    separator: "#667181",
+    separator: "#505b6b",
     track: "#444d5a",
     blue: "#98bce5",
     lavender: "#c2abe7",
@@ -33,9 +40,10 @@ const palettes = {
   light: {
     background: "#f9fafb",
     text: "#293445",
+    value: "#4a596a",
     dim: "#5e6c7c",
-    separator: "#7c899a",
-    track: "#c3ceda",
+    separator: "#94a0ac",
+    track: "#bbc7d3",
     blue: "#376ba2",
     lavender: "#77549b",
     green: "#34715c",
@@ -65,8 +73,8 @@ const contrast = (foreground: string, background: string) => {
 test("wide layout uses consistent separators, provider prefix and compact metrics", () => {
   const data = example();
   assert.deepEqual(textRows(data), [
-    ["atlas │ main │ 3 modified · 1 staged · 2 untracked │ 2 ahead", "[codex] gpt-5.4 [high]"],
-    ["182k▰▰▰▰▰▰▰▰ 500k 36% │ ↑217k ↓12k │ cache 92% │ $0.050", "● working │ 12 42tk/s"],
+    ["atlas │ main │ 3 modified · 1 staged · 2 untracked · 2 ahead", "[codex] gpt-5.4 [high]"],
+    ["182k ▰▰▰▰▰▰▰▰ 500k 36% │ ↑217k ↓12k │ cache 92% │ $0.050", "● working │ 00:12  42tk/s"],
   ]);
   assert.equal(taskText({ state: "done", elapsedMs: 48000, speed: 56 }), "✓ done │ 48s 56tk/s");
 });
@@ -89,18 +97,24 @@ test("context, model and token totals preserve literal brackets and single space
   const [top, bottom] = textRows(data);
   assert.equal(top[1], "[openai] gpt-6-astra [low]");
   // Percentage is calculated from actual usage, not the rounded labels.
-  assert.equal(bottom[0], "15k▰▰▰▰▰▰▰▰ 272k 6% │ ↑129.7k ↓35.5k │ cache 92% │ $0.050");
+  assert.equal(bottom[0], "15k ▰▰▰▰▰▰▰▰ 272k 6% │ ↑129.7k ↓35.5k │ cache 92% │ $0.050");
   data.context.tokens = 54400;
-  assert.match(textRows(data)[1][0], /^54\.4k▰{8} 272k 20% │ /);
+  assert.match(textRows(data)[1][0], /^54\.4k ▰{8} 272k 20% │ /);
 });
 
 test("all widths, states and palettes render exactly two bounded rows", () => {
-  for (const state of ["working", "done", "aborted", "error", "idle"] as const)
+  for (const [state, speed] of [
+    ["working", null],
+    ["working", 42],
+    ["done", 42],
+    ["aborted", 42],
+    ["error", 42],
+    ["idle", null],
+  ] as const)
     for (const appearance of ["dark", "light"] as const)
       for (const columns of [0, 1, 2, 4, 8, 15, 20, 30, 40, 60, 80, 100, 120, 160, 240]) {
         const data = example();
-        data.task.state = state;
-        data.task.elapsedMs = 5415000;
+        data.task = { state, elapsedMs: 5415000, speed };
         data.git.repo = "仓库-🧪-e\u0301-with-a-long-name";
         data.git.branch = "feature/very-long-branch-for-terminal-width-check";
         data.model = "claude-opus-4-6-with-an-extra-long-model-name";
@@ -110,8 +124,11 @@ test("all widths, states and palettes render exactly two bounded rows", () => {
           assert.ok(visibleWidth(row) <= columns);
           assert.doesNotMatch(row, /[\r\n]/);
           const parts = splitRow(row);
-          assert.ok(parts.length <= 2);
-          for (const part of parts) assert.doesNotMatch(part.trimStart(), / {2}/);
+          // Only a working rate may use leading spaces inside a group.
+          for (const part of parts) {
+            const label = state === "working" ? part.replace(/(?: {1,3}\d+tk\/s| {7}—)$/, "") : part;
+            assert.doesNotMatch(label.trimStart(), / {2}/);
+          }
           if (parts.length === 2) assert.equal(visibleWidth(row), columns);
         }
       }
@@ -134,6 +151,12 @@ test("Git warnings and unique dirty count are protected as space shrinks", () =>
   assert.doesNotMatch(noUpstream, /synced/);
   data.git.upstream = "origin/missing";
   assert.match(textRows(data, 120)[0][0], /upstream unknown/);
+});
+
+test("a compact Git summary groups a stale status with the missing upstream", () => {
+  const data = example();
+  Object.assign(data.git, { upstream: null, ahead: null, behind: null, remoteState: "cached", localStale: true });
+  assert.equal(textRows(data, 60)[0][0], "atlas │ main │ status stale · no upstream");
 });
 
 test("no terminal control injection through repo/provider/model/thinking labels", () => {
@@ -170,12 +193,32 @@ test("shrinking width drops provider, then thinking, before clipping the model",
   assert.match(textRows(data, 12)[0][0], /2 conflicts/);
 });
 
+test("the 88-column layout keeps the working clock and usage in place while seconds and speed change", () => {
+  const data = example();
+  data.context = { tokens: 89100, capacity: 272000 };
+  data.usage = { input: 672700, output: 86100, cache: 100, cost: 21.49 };
+  const usage = "89.1k ▰▰▰▰ 272k 33% │ ↑672.7k ↓86.1k │ cache 100% │ $21.490";
+  for (const [seconds, speed, expected] of [
+    [5, null, "00:05       —"],
+    [58, 9, "00:58   9tk/s"],
+    [59, 75, "00:59  75tk/s"],
+    [60, 75, "01:00  75tk/s"],
+    [61, 101, "01:01 101tk/s"],
+  ] as const) {
+    data.task = { state: "working", elapsedMs: seconds * 1000, speed };
+    const row = stripVTControlCharacters(renderFooter(data, 88, theme("dark"))[1]);
+    assert.equal(row, `${usage}    ● working │ ${expected}`);
+  }
+  data.task.speed = 1234;
+  assert.match(textRows(data, 88)[1][1], /01:01 1234tk\/s$/);
+});
+
 test("compact task states keep the icon and time before dropping to just the icon", () => {
   const data = example();
   data.task = { state: "working", elapsedMs: 133000, speed: 70 };
   for (const [width, label] of [
-    [160, "● working │ 02:13 70tk/s"],
-    [60, "● 02:13 70tk/s"],
+    [160, "● working │ 02:13  70tk/s"],
+    [60, "● 02:13  70tk/s"],
     [30, "● 02:13"],
     [12, "●"],
   ] as const) {
@@ -235,24 +278,24 @@ test("invalid context values are displayed as unknown", () => {
   for (const tokens of [NaN, Infinity, -1]) {
     const data = example();
     data.context.tokens = tokens;
-    assert.match(textRows(data)[1][0], /^\?▰{8} 500k \?% │ /);
+    assert.match(textRows(data)[1][0], /^\? ▰{8} 500k \?% │ /);
   }
   for (const capacity of [NaN, Infinity, -1, 0]) {
     const data = example();
     data.context.capacity = capacity;
-    assert.match(textRows(data)[1][0], /^\?▰{8} \? \?% │ /);
+    assert.match(textRows(data)[1][0], /^\? ▰{8} \? \?% │ /);
   }
 });
 
 test("stopped task metrics use unit suffixes and one space before compact throughput", () => {
   for (const [elapsedMs, clock, units] of [
-    [5000, "05", "05s"],
-    [30000, "30", "30s"],
+    [5000, "00:05", "05s"],
+    [30000, "00:30", "30s"],
     [133000, "02:13", "02m13s"],
     [324000, "05:24", "05m24s"],
     [5415000, "01:30:15", "01h30m15s"],
   ] as const) {
-    assert.equal(taskText({ state: "working", elapsedMs, speed: 70 }), `● working │ ${clock} 70tk/s`);
+    assert.equal(taskText({ state: "working", elapsedMs, speed: 70 }), `● working │ ${clock}  70tk/s`);
     assert.equal(taskText({ state: "done", elapsedMs, speed: 105 }), `✓ done │ ${units} 105tk/s`);
     assert.equal(taskText({ state: "aborted", elapsedMs, speed: 105 }), `■ aborted │ ${units} —`);
     assert.equal(taskText({ state: "error", elapsedMs, speed: 105 }), `× error │ ${units} —`);
@@ -262,22 +305,34 @@ test("stopped task metrics use unit suffixes and one space before compact throug
 });
 
 test("task time and throughput have distinct colors in both themes; unavailable rates stay dim", () => {
-  for (const [appearance, timeColor, speedColor] of [
-    ["dark", "#9aa6b5", "#c2abe7"],
-    ["light", "#5e6c7c", "#77549b"],
-  ] as const) {
-    const palette = theme(appearance);
+  for (const appearance of ["dark", "light"] as const) {
+    const palette = palettes[appearance];
     for (const state of ["working", "done", "aborted", "error"] as const) {
       for (const speed of [null, 0, 70]) {
         const data = example();
         data.task = { state, elapsedMs: 324000, speed };
-        const row = renderFooter(data, 160, palette)[1];
+        const row = renderFooter(data, 160, theme(appearance))[1];
         const time = state === "working" ? "05:24" : "05m24s";
         const hasSpeed = speed !== null && (state === "working" || state === "done");
         const rate = hasSpeed ? `${speed}tk/s` : "—";
-        assert.ok(row.includes(palette.style(time, { fg: parseColor(timeColor), dim: false })));
-        assert.ok(row.includes(palette.style(rate, { fg: parseColor(hasSpeed ? speedColor : timeColor), dim: false })));
+        expectColor(row, time, palette.value);
+        expectColor(row, state === "working" ? rate.padStart(7) : rate, hasSpeed ? palette.lavender : palette.dim);
       }
+    }
+  }
+});
+
+test("256-color terminals distinguish task time from status, speed and the cache label", () => {
+  const data = example();
+  data.task = { state: "done", elapsedMs: 12000, speed: 42 };
+  for (const appearance of ["dark", "light"] as const) {
+    const row = renderFooter(data, 160, theme(appearance, "256color"))[1];
+    const colors = new Map(Array.from(row.matchAll(/\x1b\[38;5;(\d+)m([^\x1b]+)\x1b\[39m/g), (m) => [m[2], m[1]]));
+    const time = colors.get("12s");
+    assert.ok(time);
+    for (const label of ["✓", "42tk/s", "cache "]) {
+      assert.ok(colors.has(label));
+      assert.notEqual(time, colors.get(label), `${appearance}: ${label}`);
     }
   }
 });
@@ -345,9 +400,12 @@ test("Git identities stay neutral while actionable states retain semantic colors
 test("capacity limits and ordinary metrics stay neutral while context usage follows thresholds", () => {
   for (const appearance of ["dark", "light"] as const) {
     const palette = palettes[appearance];
-    for (const key of ["text", "dim", "blue", "lavender", "green", "amber", "red"] as const) {
+    for (const key of ["text", "value", "dim", "blue", "lavender", "green", "amber", "red"] as const) {
       assert.ok(contrast(palette[key], palette.background) >= 4.5, `${appearance}: ${key}`);
     }
+    const weight = (hex: string) => contrast(hex, palette.background);
+    assert.ok(weight(palette.text) > weight(palette.value) && weight(palette.value) > weight(palette.dim));
+    for (const fill of [palette.blue, palette.amber, palette.red]) assert.ok(contrast(fill, palette.track) >= 3);
     for (const percent of [0, 69.9, 70, 89.9, 90, 110, null]) {
       const data = example();
       data.context.tokens = percent === null ? null : percent * 5000;
@@ -355,15 +413,18 @@ test("capacity limits and ordinary metrics stay neutral while context usage foll
       const row = renderFooter(data, 160, theme(appearance))[1];
       const tokens = percent === null ? "?" : formatNumber(percent * 5000);
       const usage = percent === null ? "?" : Math.round(percent);
-      assert.ok(splitRow(row)[0].startsWith(`${tokens}▰▰▰▰▰▰▰▰ 500k ${usage}% │ `));
-      expectColor(row, tokens, palette[tone]);
+      assert.ok(splitRow(row)[0].startsWith(`${tokens} ▰▰▰▰▰▰▰▰ 500k ${usage}% │ `));
+      expectColor(row, `${tokens} `, palette.dim);
+      const filled = Math.round((Math.min(percent ?? 0, 100) * 8) / 100);
+      if (filled) expectColor(row, "▰".repeat(filled), palette[tone]);
+      if (filled < 8) expectColor(row, "▰".repeat(8 - filled), palette.track);
       expectColor(row, " 500k", palette.dim);
       expectColor(row, ` ${usage}%`, palette[tone]);
       expectColor(row, "↑217k", palette.lavender);
       expectColor(row, "↓12k", palette.lavender);
       expectColor(row, "cache ", palette.dim);
-      expectColor(row, "92%", palette.text);
-      expectColor(row, "$0.050", palette.text);
+      expectColor(row, "92%", palette.value);
+      expectColor(row, "$0.050", palette.value);
     }
   }
 });
@@ -426,14 +487,14 @@ test("number formatting uses compact, stable units", () => {
   }
 });
 
-test("duration uses zero-padded clock fields and omits only unused leading fields", () => {
+test("the working clock starts with minutes and adds hours when needed", () => {
   for (const [ms, expected] of [
-    [0, "00"],
-    [999, "00"],
-    [1000, "01"],
-    [9000, "09"],
-    [59000, "59"],
-    [59999, "59"],
+    [0, "00:00"],
+    [999, "00:00"],
+    [1000, "00:01"],
+    [9000, "00:09"],
+    [59000, "00:59"],
+    [59999, "00:59"],
     [60000, "01:00"],
     [61000, "01:01"],
     [189000, "03:09"],

@@ -8,6 +8,7 @@ import { getCapabilities, Marked, type Token, type Tokens } from "@earendil-work
 
 const markdown = new Marked();
 const bareFilenames = new Set(["LICENSE", "LICENCE", "README", "Makefile", "Dockerfile", "CHANGELOG", "COPYING"]);
+const locationSuffix = /(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L\d+)?)$/;
 
 type ToHref = (path: string) => string | undefined;
 const nativeHref: ToHref = (path) => pathToFileURL(path).href;
@@ -47,23 +48,28 @@ function fileHref(path: string, cwd: string, toHref: ToHref): string | undefined
 
 function fileResolver(cwd: string, toHref: ToHref): ToHref {
   const checked = new Map<string, string | undefined>();
-  return (candidate) => {
-    // Different line references share one file probe and, on WSL, one wslpath call.
-    const path = candidate.replace(/:\d+(?::\d+)?$/, "");
+  function lookup(path: string) {
     if (!checked.has(path)) checked.set(path, fileHref(path, cwd, toHref));
     return checked.get(path);
+  }
+  return (candidate) => {
+    const path = candidate.replace(locationSuffix, "");
+    // A literal #L suffix can be part of a filename. Prefer an exact match.
+    return candidate[path.length] === "#" ? (lookup(candidate) ?? lookup(path)) : lookup(path);
   };
 }
 
 // Only ordinary prose needs the filename heuristic. A code span can name any file.
 function prosePath(word: string): string | undefined {
-  const path = word.replace(/[.:]+$/, "");
-  if (!/[.\\/]/.test(path) && !bareFilenames.has(path.split(":", 1)[0])) return;
-  if (/^(?:[a-z]:[\\/])?[\p{L}\p{M}\p{N}_.~+@/\\-]+(?::\d+(?::\d+)?)?$/iu.test(path)) return path;
+  const label = word.replace(/[.:]+$/, "");
+  const path = label.replace(locationSuffix, "");
+  if (!/[.\\/]/.test(path) && !bareFilenames.has(path)) return;
+  if (/^(?:[a-z]:[\\/])?[\p{L}\p{M}\p{N}_.~+@/\\-]+$/iu.test(path)) return label;
 }
 
 // Replace just a simple Markdown destination, keeping the original label and title.
 function linkDestination(raw: string, destination: string, target: ToHref): string {
+  if (destination.startsWith("#")) return raw;
   const match = /^(\[[\s\S]*\]\(\s*)(<[^>\n]+>|[^()\s]+)([\s\S]*\))$/.exec(raw);
   if (!match) return raw;
   const [, prefix, path, suffix] = match;

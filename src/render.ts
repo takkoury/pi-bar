@@ -7,6 +7,7 @@ import type { TaskSnapshot, UsageTotals } from "./metrics.ts";
 
 type Tone =
   | "text"
+  | "value"
   | "dim"
   | "separator"
   | "blue"
@@ -44,6 +45,7 @@ export interface FooterData {
 }
 
 const MIN_PAIR_GAP = 4;
+const WORKING_RATE_WIDTH = "100tk/s".length;
 const taskStyles = {
   working: ["●", "blue"],
   done: ["✓", "green"],
@@ -66,8 +68,9 @@ const thinkingTones = new Map<string, Tone>([
 const palettes = {
   dark: {
     text: "#e5e8ee",
+    value: "#b4bfce",
     dim: "#9aa6b5",
-    separator: "#667181",
+    separator: "#505b6b",
     blue: "#98bce5",
     lavender: "#c2abe7",
     green: "#9ac9b3",
@@ -83,14 +86,15 @@ const palettes = {
   },
   light: {
     text: "#293445",
+    value: "#4a596a",
     dim: "#5e6c7c",
-    separator: "#7c899a",
+    separator: "#94a0ac",
     blue: "#376ba2",
     lavender: "#77549b",
     green: "#34715c",
     amber: "#996019",
     red: "#b2434e",
-    track: "#c3ceda",
+    track: "#bbc7d3",
     "thinking-minimal": "#706779",
     "thinking-low": "#705c86",
     "thinking-medium": "#704e99",
@@ -105,6 +109,12 @@ const colors = Object.fromEntries(
     Object.fromEntries(Object.entries(palette).map(([key, hex]) => [key, parseColor(hex)])),
   ]),
 ) as Record<"dark" | "light", Record<Tone, ReturnType<typeof parseColor>>>;
+
+// RGB quantization merges values with lavender on dark terminals and green on light ones.
+const indexedColors = {
+  dark: { ...colors.dark, value: parseColor(250) },
+  light: { ...colors.light, value: parseColor(240) },
+};
 
 /** Untrusted repo/model/status names must not inject terminal escapes or extra rows. */
 const cleanText = (text: string): string =>
@@ -141,7 +151,7 @@ export function formatNumber(value: number): string {
 export function formatDuration(ms: number, style: "clock" | "units" = "clock"): string {
   const seconds = Math.floor(ms / 1000);
   const parts: [number, string][] = [[seconds % 60, "s"]];
-  if (seconds >= 60) parts.unshift([Math.floor(seconds / 60) % 60, "m"]);
+  if (style === "clock" || seconds >= 60) parts.unshift([Math.floor(seconds / 60) % 60, "m"]);
   if (seconds >= 3600) parts.unshift([Math.floor(seconds / 3600), "h"]);
   return parts
     .map(([value, unit]) => String(value).padStart(2, "0") + (style === "units" ? unit : ""))
@@ -192,12 +202,13 @@ function gitVariants(data: GitSnapshot): Variants {
   // Order matters: at the smallest widths there may be room for just one warning.
   const warnings = [conflicts, local, remote].filter((parts) => parts.length);
   const summary = warnings.length ? joinGroups(warnings, " · ") : dirty;
-  const comparison = joinGroups([remote, difference], " · ");
+  const status = (files: Parts) => joinGroups([local, files, remote, difference], " · ");
+  const compactStatus = status(compact);
   return [
-    variant(fullIdentity, local, details.length ? details : clean, comparison),
-    variant(fullIdentity, local, compact, comparison),
-    variant(shortIdentity, local, compact, comparison),
-    variant(shortIdentity, summary, data.upstream ? [] : difference),
+    variant(fullIdentity, status(details.length ? details : clean)),
+    variant(fullIdentity, compactStatus),
+    variant(shortIdentity, compactStatus),
+    variant(shortIdentity, data.upstream ? summary : joinGroups([summary, difference], " · ")),
     variant(shortBranch, summary),
     variant(shortBranch, warnings[0] ?? []),
     variant(warnings[0] ?? shortBranch),
@@ -217,7 +228,7 @@ function modelVariants(data: FooterData): [Variant, Variant, Variant] {
   return [variant([segment(prefix, "dim"), ...label, ...level]), variant([...label, ...level]), variant(label)];
 }
 
-function usageVariants(data: FooterData): Variants {
+function usageVariants(data: FooterData) {
   const { tokens, capacity } = data.context;
   const validCapacity = Number.isFinite(capacity) && capacity > 0;
   const known = tokens !== null && Number.isFinite(tokens) && tokens >= 0 && validCapacity;
@@ -229,7 +240,7 @@ function usageVariants(data: FooterData): Variants {
   const context = (cells: number): Parts => {
     const filled = Math.round((Math.min(100, percent) * cells) / 100);
     return [
-      segment(used, tone),
+      segment(`${used} `, "dim"),
       segment("▰".repeat(filled), tone),
       segment("▰".repeat(cells - filled), "track"),
       segment(` ${limit}`, "dim"),
@@ -242,39 +253,39 @@ function usageVariants(data: FooterData): Variants {
     segment(`↓${formatNumber(data.usage.output)}`, "lavender"),
   ];
   const cache =
-    data.usage.cache === null ? [] : [segment("cache ", "dim"), segment(`${Math.round(data.usage.cache)}%`)];
-  const cost = [segment(`$${data.usage.cost.toFixed(3)}`)];
+    data.usage.cache === null ? [] : [segment("cache ", "dim"), segment(`${Math.round(data.usage.cache)}%`, "value")];
+  const cost = [segment(`$${data.usage.cost.toFixed(3)}`, "value")];
   const compact = context(6);
-  return [
-    variant(context(8), io, cache, cost),
-    variant(compact, io, cache, cost),
-    variant(compact, io, cost),
-    variant(compact, io),
-    variant(compact),
-    variant(context(4)),
-    variant([segment(percentage, tone)]),
-  ];
+  const small = context(4);
+  const full = [context(8), compact, small].map((bar) => variant(bar, io, cache, cost));
+  return {
+    full,
+    compact: [...full, variant(compact, io, cost), variant(compact, io), variant(compact), variant(small)],
+    percent: variant([segment(percentage, tone)]),
+  };
 }
 
 function taskVariants(task: TaskSnapshot) {
   const [icon, tone] = taskStyles[task.state];
-  const symbol = [{ ...segment(icon, tone), pulse: task.state === "working" }];
+  const working = task.state === "working";
+  const symbol = [{ ...segment(icon, tone), pulse: working }];
   const status = [...symbol, segment(` ${task.state}`, tone)];
   const iconOnly = variant(symbol);
   if (task.state === "idle") return { full: variant(status), compact: [iconOnly], minimum: [iconOnly], iconOnly };
   const time = [
-    segment(
-      task.elapsedMs === null ? "—" : formatDuration(task.elapsedMs, task.state === "working" ? "clock" : "units"),
-      "dim",
-    ),
+    task.elapsedMs === null
+      ? segment("—", "dim")
+      : segment(formatDuration(task.elapsedMs, working ? "clock" : "units"), "value"),
   ];
   const { speed } = task;
-  const hasSpeed = speed !== null && Number.isFinite(speed) && (task.state === "working" || task.state === "done");
-  const rate = [segment(hasSpeed ? `${Math.round(speed)}tk/s` : "—", hasSpeed ? "lavender" : "dim")];
+  const hasSpeed = speed !== null && Number.isFinite(speed) && (working || task.state === "done");
+  const speedText = hasSpeed ? `${Math.round(speed)}tk/s` : "—";
+  // Keep the clock anchored while the first response arrives and the rate changes.
+  const rate = [segment(working ? speedText.padStart(WORKING_RATE_WIDTH) : speedText, hasSpeed ? "lavender" : "dim")];
   const elapsed = variant(joinGroups([symbol, time], " "));
   const compact = [elapsed];
   if (task.state === "error" || task.state === "aborted") compact.unshift(variant(status, time));
-  else if (hasSpeed) compact.unshift(variant(joinGroups([symbol, time, rate], " ")));
+  else if (working || hasSpeed) compact.unshift(variant(joinGroups([symbol, time, rate], " ")));
   return {
     full: variant(status, joinGroups([time, rate], " ")),
     compact,
@@ -325,17 +336,16 @@ function identityRow(data: FooterData, columns: number): Pair {
 function activityRow(data: FooterData, columns: number): Pair {
   const usage = usageVariants(data);
   const task = taskVariants(data.task);
-  const percent = usage[usage.length - 1];
   return (
-    fitPair([usage[0]], [task.full], columns) ??
-    fitPair(usage.slice(0, -1), task.compact, columns) ??
-    fitPair([percent], task.minimum, columns) ?? { left: [], right: task.iconOnly.parts }
+    fitPair(usage.full, [task.full], columns) ??
+    fitPair(usage.compact, task.compact, columns) ??
+    fitPair([usage.percent], task.minimum, columns) ?? { left: [], right: task.iconOnly.parts }
   );
 }
 
 export function renderFooter(data: FooterData, columns: number, theme: Theme, pulse = false): string[] {
   columns = normalizeColumns(columns);
-  const palette = colors[theme.appearance];
+  const palette = (theme.getColorMode?.() === "256color" ? indexedColors : colors)[theme.appearance];
   const paint = (parts: Parts) =>
     parts.map((part) => theme.style(part.text, { fg: palette[part.tone], dim: Boolean(part.pulse && pulse) })).join("");
   return [identityRow(data, columns), activityRow(data, columns)].map(({ left, right }) => {

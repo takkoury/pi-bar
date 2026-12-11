@@ -29,6 +29,29 @@ test("local files resolve against the session cwd; only the displayed label incl
   );
 });
 
+test("line ranges and GitHub line anchors keep their labels and link to the local file", (t) => {
+  const { cwd, href } = project(t);
+  const name = "src/foo.ts";
+  const source = "见 src/foo.ts:12-17，`src/foo.ts:12:5-17:8`、src/foo.ts#L12、[实现](src/foo.ts#L12-L17)。";
+  const link = (label: string) => `[${label}](<${href(name)}>)`;
+  const linked = linkLocalFiles(source, cwd);
+  assert.equal(
+    linked,
+    `见 ${link("src/foo.ts:12-17")}，${link("`src/foo.ts:12:5-17:8`")}、${link("src/foo.ts#L12")}、${link("实现")}。`,
+  );
+  assert.equal(linkLocalFiles(linked, cwd), linked);
+  const untouched = "src/foo.ts#intro missing.ts:1-3 [外部](https://example.org/src/foo.ts#L12) [页内](#L12)";
+  assert.equal(linkLocalFiles(untouched, cwd), untouched);
+});
+
+test("an existing filename ending in #L12 wins over the line anchor", (t) => {
+  const { cwd, href } = project(t);
+  for (const name of ["src/foo.ts#L12", "#L12"]) {
+    writeFileSync(join(cwd, name), "");
+    assert.equal(linkLocalFiles(`\`${name}\` [页内](#L12)`, cwd), `[\`${name}\`](<${href(name)}>) [页内](#L12)`);
+  }
+});
+
 test("bare prose performs no file probes; explicit paths and quoted extensionless names still work", (t) => {
   const { cwd, href } = project(t);
   writeFileSync(join(cwd, "tool"), "");

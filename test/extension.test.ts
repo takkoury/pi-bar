@@ -186,10 +186,10 @@ test("extension lifecycle: continuation, final result, abort/error, model/thinki
 
   h.setTokens(null);
   await h.emit("session_compact");
-  assert.match(h.rows()![1], /\?▰+ 500k \?%/);
+  assert.match(h.rows()![1], /\? ▰+ 500k \?%/);
   h.setTokens(20000);
   await h.emit("model_select");
-  assert.match(h.rows()![1], /20k▰+ 500k 4%/);
+  assert.match(h.rows()![1], /20k ▰+ 500k 4%/);
   h.ctx.thinkingLevel = "low";
   await h.emit("thinking_level_select");
   assert.match(h.rows()![0], /\[openai\] gpt-test \[low\]/);
@@ -197,7 +197,7 @@ test("extension lifecycle: continuation, final result, abort/error, model/thinki
   assert.equal(h.state().subscriptions, 0);
   await h.run("on");
   assert.equal(h.state().subscriptions, 1);
-  assert.match(h.rows()![1], /20k▰{8} 500k 4%/);
+  assert.match(h.rows()![1], /20k ▰{8} 500k 4%/);
   assert.deepEqual(h.notifications, []);
   await h.emit("session_shutdown");
   assert.equal(h.state().subscriptions, 0);
@@ -433,7 +433,7 @@ test("tasks settle while the footer is off, and only the new footer reads the up
 
   h.setTokens(20000);
   await h.run("on");
-  assert.match(h.rows()![1], /20k▰+ 500k 4%.*✓ done.*50tk\/s/);
+  assert.match(h.rows()![1], /20k ▰+ 500k 4%.*✓ done.*50tk\/s/);
   original.invalidate();
   h.rows();
   assert.equal(h.state().statsReads, 2);
@@ -452,17 +452,17 @@ test("statistics cache avoids rescanning history until its inputs change", async
 
   h.setTokens(20000);
   h.state().footer!.invalidate();
-  assert.match(h.rows()![1], /20k▰+ 500k 4%/);
+  assert.match(h.rows()![1], /20k ▰+ 500k 4%/);
   assert.equal(h.state().statsReads, 3);
 
   h.setTokens(30000);
   h.setSession("replacement");
-  assert.match(h.rows()![1], /30k▰+ 500k 6%/);
+  assert.match(h.rows()![1], /30k ▰+ 500k 6%/);
   assert.equal(h.state().statsReads, 4);
 
   h.setTokens(40000);
   h.ctx.model = { ...h.ctx.model!, id: "replacement-model" };
-  assert.match(h.rows()![1], /40k▰+ 500k 8%/);
+  assert.match(h.rows()![1], /40k ▰+ 500k 8%/);
   assert.equal(h.state().statsReads, 5);
 });
 
