@@ -12,7 +12,13 @@ const isNonNegative = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 const nonNegative = (value: number | undefined): number => (isNonNegative(value) ? value : 0);
 
-/** Same full-session accounting scope as pi: includes abandoned paths and auxiliary calls. */
+function cacheRate(usage: Usage): number | null {
+  const read = nonNegative(usage.cacheRead);
+  const total = nonNegative(usage.input) + read + nonNegative(usage.cacheWrite);
+  return total > 0 ? (read / total) * 100 : null;
+}
+
+/** Pi counts all branches and auxiliary calls. Only the latest assistant response sets the cache rate. */
 export function sessionUsage(entries: readonly SessionEntry[]): UsageTotals {
   const totals: UsageTotals = { input: 0, output: 0, cost: 0, cache: null };
   const add = (usage?: Usage) => {
@@ -22,19 +28,14 @@ export function sessionUsage(entries: readonly SessionEntry[]): UsageTotals {
     totals.cost += nonNegative(usage.cost?.total);
   };
   for (const entry of entries) {
-    if (entry.type === "message") {
-      const message = entry.message;
-      if (message.role === "assistant") {
-        add(message.usage);
-        const prompt =
-          nonNegative(message.usage.input) +
-          nonNegative(message.usage.cacheRead) +
-          nonNegative(message.usage.cacheWrite);
-        totals.cache = prompt > 0 ? (nonNegative(message.usage.cacheRead) / prompt) * 100 : null;
-      } else if (message.role === "toolResult") add(message.usage);
-    } else if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") {
+    if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") {
       add(entry.usage);
     }
+    if (entry.type !== "message") continue;
+    const { message } = entry;
+    if (message.role !== "assistant" && message.role !== "toolResult") continue;
+    add(message.usage);
+    if (message.role === "assistant") totals.cache = cacheRate(message.usage);
   }
   return totals;
 }
@@ -46,6 +47,11 @@ export interface TaskSnapshot {
   speed: number | null;
 }
 export const TASK_ENTRY = "pi-bar:task:v1";
+const idle: TaskSnapshot = { state: "idle", elapsedMs: null, speed: null };
+
+function tokensPerSecond(tokens: number, ms: number): number | null {
+  return tokens > 0 && ms > 0 ? (tokens * 1000) / ms : null;
+}
 
 function parseTaskSnapshot(data: unknown): TaskSnapshot | undefined {
   if (!data || typeof data !== "object") return;
@@ -68,7 +74,7 @@ export class TaskTracker {
   private requestMs = 0;
   private latestSpeed: number | null = null;
   private lastStop: AssistantMessage["stopReason"] | null = null;
-  private final: TaskSnapshot = { state: "idle", elapsedMs: null, speed: null };
+  private final: TaskSnapshot = idle;
 
   constructor(clock = () => performance.now()) {
     this.clock = clock;
@@ -93,18 +99,20 @@ export class TaskTracker {
     this.requestStartedAt = this.clock();
   }
 
-  response(message: AssistantMessage): void {
+  response({ stopReason, durationMs, usage }: AssistantMessage): void {
     if (this.startedAt === null) return;
-    this.lastStop = message.stopReason;
+    this.lastStop = stopReason;
     // Host timing covers the entire request (including network/prefill/reasoning), not tools.
-    const ms = message.durationMs ?? (this.requestStartedAt === null ? null : this.clock() - this.requestStartedAt);
+    const ms = durationMs ?? (this.requestStartedAt === null ? null : this.clock() - this.requestStartedAt);
     this.requestStartedAt = null;
-    const output = nonNegative(message.usage.output);
-    if (ms !== null && Number.isFinite(ms) && ms > 0 && message.stopReason !== "deferred") {
-      this.tokens += output;
-      this.requestMs += ms;
-      this.latestSpeed = output > 0 ? (output * 1000) / ms : null;
-    } else this.latestSpeed = null;
+    if (!isNonNegative(ms) || ms === 0 || stopReason === "deferred") {
+      this.latestSpeed = null;
+      return;
+    }
+    const output = nonNegative(usage.output);
+    this.tokens += output;
+    this.requestMs += ms;
+    this.latestSpeed = tokensPerSecond(output, ms);
   }
 
   /** Returns a record only for a newly settled task. */
@@ -114,7 +122,7 @@ export class TaskTracker {
     this.final = {
       state,
       elapsedMs: Math.max(0, this.clock() - this.startedAt),
-      speed: state === "done" && this.tokens > 0 && this.requestMs > 0 ? (this.tokens * 1000) / this.requestMs : null,
+      speed: state === "done" ? tokensPerSecond(this.tokens, this.requestMs) : null,
     };
     this.startedAt = this.requestStartedAt = null;
     return this.snapshot();
@@ -132,14 +140,12 @@ export class TaskTracker {
 
   restore(branch: readonly SessionEntry[]): void {
     this.startedAt = this.requestStartedAt = null;
-    this.final = { state: "idle", elapsedMs: null, speed: null };
-    // Never attach an older task's timing to a newer, interrupted/unmeasured task.
-    for (let i = branch.length - 1; i >= 0; i--) {
-      const entry = branch[i];
-      if (entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant")) return;
-      if (entry.type !== "custom" || entry.customType !== TASK_ENTRY) continue;
-      this.final = parseTaskSnapshot(entry.data) ?? this.final;
-      return;
-    }
+    // A newer user or assistant message invalidates timing from an earlier task.
+    const last = branch.findLast(
+      (entry) =>
+        (entry.type === "custom" && entry.customType === TASK_ENTRY) ||
+        (entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant")),
+    );
+    this.final = parseTaskSnapshot(last?.type === "custom" ? last.data : undefined) ?? idle;
   }
 }

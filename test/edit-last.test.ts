@@ -19,7 +19,7 @@ function harness() {
     hasPendingMessages: () => state.pending,
     navigateTree: async (id: string, options: unknown) => {
       assert.deepEqual(options, { summarize: false });
-      assert.notEqual(id, sm.getLeafId(), "Pi ignores navigation to the current leaf");
+      assert.notEqual(id, sm.getLeafId(), "Pi 1.7 ignores navigation to the current leaf");
       targets.push(id);
       return { cancelled: state.cancelled };
     },

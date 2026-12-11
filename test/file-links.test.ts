@@ -39,14 +39,23 @@ test("bare prose performs no file probes; explicit paths and quoted extensionles
     assert.equal(linkLocalFiles(prose, cwd), prose);
     assert.equal(stat.mock.callCount(), 0);
     assert.equal(
-      linkLocalFiles("tool `tool` LICENSE:2 LICENSE:2", cwd),
-      `tool [\`tool\`](<${href("tool")}>) [LICENSE:2](<${href("LICENSE")}>) [LICENSE:2](<${href("LICENSE")}>)`,
+      linkLocalFiles("tool `tool` LICENSE:2 LICENSE:8:4", cwd),
+      `tool [\`tool\`](<${href("tool")}>) [LICENSE:2](<${href("LICENSE")}>) [LICENSE:8:4](<${href("LICENSE")}>)`,
     );
     assert.equal(stat.mock.callCount(), 2);
   } finally {
     stat.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+test("multiline quotes and lists preserve prefixes, line endings and fenced code", (t) => {
+  const { cwd, href } = project(t);
+  const block = (first: string, second: string) =>
+    `> - [x] ${first}\r\n>   ${second}\r>\n>   ~~~\n>   README.md\n>   ~~~`;
+  const linked = linkLocalFiles(block("README.md", "src/foo.ts:8"), cwd);
+  assert.equal(linked, block(`[README.md](<${href("README.md")}>)`, `[src/foo.ts:8](<${href("src/foo.ts")}>)`));
+  assert.equal(linkLocalFiles(linked, cwd), linked);
 });
 
 test("protects links, images, definitions, remote paths and code blocks from nested links", (t) => {

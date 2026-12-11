@@ -9,7 +9,7 @@ import { getCapabilities, Marked, type Token, type Tokens } from "@earendil-work
 const markdown = new Marked();
 const bareFilenames = new Set(["LICENSE", "LICENCE", "README", "Makefile", "Dockerfile", "CHANGELOG", "COPYING"]);
 
-type ToHref = (absolute: string) => string | undefined;
+type ToHref = (path: string) => string | undefined;
 const nativeHref: ToHref = (path) => pathToFileURL(path).href;
 
 // Windows Terminal opens the URL on Windows, not inside the distro. wslpath
@@ -25,9 +25,7 @@ const wslHref: ToHref = (absolute) => {
   return pathToFileURL(path, { windows: true }).href;
 };
 
-function fileHref(candidate: string, cwd: string, toHref: ToHref): string | undefined {
-  // Line/column annotations belong to the label, not the filename.
-  const path = candidate.replace(/:\d+(?::\d+)?$/, "");
+function fileHref(path: string, cwd: string, toHref: ToHref): string | undefined {
   const drivePath = /^[a-z]:[\\/]/i.test(path);
   if (
     !path ||
@@ -47,12 +45,50 @@ function fileHref(candidate: string, cwd: string, toHref: ToHref): string | unde
   }
 }
 
-export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nativeHref): string {
+function fileResolver(cwd: string, toHref: ToHref): ToHref {
   const checked = new Map<string, string | undefined>();
-  function target(path: string) {
+  return (candidate) => {
+    // Different line references share one file probe and, on WSL, one wslpath call.
+    const path = candidate.replace(/:\d+(?::\d+)?$/, "");
     if (!checked.has(path)) checked.set(path, fileHref(path, cwd, toHref));
     return checked.get(path);
+  };
+}
+
+// Only ordinary prose needs the filename heuristic. A code span can name any file.
+function prosePath(word: string): string | undefined {
+  const path = word.replace(/[.:]+$/, "");
+  if (!/[.\\/]/.test(path) && !bareFilenames.has(path.split(":", 1)[0])) return;
+  if (/^(?:[a-z]:[\\/])?[\p{L}\p{M}\p{N}_.~+@/\\-]+(?::\d+(?::\d+)?)?$/iu.test(path)) return path;
+}
+
+// Replace just a simple Markdown destination, keeping the original label and title.
+function linkDestination(raw: string, destination: string, target: ToHref): string {
+  const match = /^(\[[\s\S]*\]\(\s*)(<[^>\n]+>|[^()\s]+)([\s\S]*\))$/.exec(raw);
+  if (!match) return raw;
+  const [, prefix, path, suffix] = match;
+  if (path !== destination && path !== `<${destination}>`) return raw;
+  const href = target(destination);
+  return href ? `${prefix}<${href}>${suffix}` : raw;
+}
+
+// Marked removes quote markers and indentation from the bodies of multiline blocks.
+// Restore each prefix only if the body matches the original line for line.
+function restorePrefixes(raw: string, body: string, linked: string): string {
+  if (linked === body) return raw;
+  const lines = raw.split("\n");
+  const before = body.split("\n");
+  const after = linked.split("\n");
+  if (before.length !== after.length) return raw;
+  for (const [i, line] of before.entries()) {
+    if (!lines[i]?.endsWith(line)) return raw;
+    lines[i] = lines[i].slice(0, lines[i].length - line.length) + after[i];
   }
+  return lines.join("\n");
+}
+
+export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nativeHref): string {
+  const target = fileResolver(cwd, toHref);
   function link(label: string, path: string): string {
     const href = target(path);
     return href ? `[${label}](<${href}>)` : label;
@@ -65,7 +101,6 @@ export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nat
     let cursor = 0;
     for (const token of tokens) {
       const start = raw.indexOf(token.raw, cursor);
-      // Marked can normalize indentation/quote prefixes inside container blocks.
       if (start < 0) return raw;
       output += raw.slice(cursor, start) + render(token);
       cursor = start + token.raw.length;
@@ -82,20 +117,11 @@ export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nat
         if (token.tokens) return rewrite(raw, token.tokens);
         // Take complete words, not a filename-looking substring of a URL or path.
         return raw.replace(/[^\s,;!?()"'`<>|，。；：！？、（）“”‘’]+/gu, (word) => {
-          const path = word.replace(/[.:]+$/, "");
-          // Bare prose isn't a filesystem query. Backticks and explicit links remain unrestricted.
-          if (!/[.\\/]/.test(path) && !bareFilenames.has(path.split(":", 1)[0])) return word;
-          if (!/^(?:[a-z]:[\\/])?[\p{L}\p{M}\p{N}_.~+@/\\-]+(?::\d+(?::\d+)?)?$/iu.test(path)) return word;
-          return link(path, path) + word.slice(path.length);
+          const path = prosePath(word);
+          return path ? link(path, path) + word.slice(path.length) : word;
         });
-      case "link": {
-        // A relative Markdown destination isn't a usable terminal URI. Keep the
-        // original label and optional title; replace just a simple local target.
-        const inline = /^(\[[\s\S]*\]\(\s*)(<[^>\n]+>|[^()\s]+)([\s\S]*\))$/.exec(raw);
-        if (!inline || (inline[2] !== token.href && inline[2] !== `<${token.href}>`)) return raw;
-        const href = target(token.href);
-        return href ? `${inline[1]}<${href}>${inline[3]}` : raw;
-      }
+      case "link":
+        return linkDestination(raw, token.href, target);
       case "table": {
         const { header, rows } = token as Tokens.Table;
         return rewrite(
@@ -105,10 +131,17 @@ export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nat
       }
       case "list":
         return rewrite(raw, token.items);
+      case "blockquote":
+      case "list_item": {
+        const { text, tokens = [] } = token;
+        if (raw.includes(text)) return rewrite(raw, tokens);
+        // Child spans include any task checkbox that Marked omitted from text.
+        const body = tokens.map((child) => child.raw).join("");
+        if (!body.endsWith(text)) return raw;
+        return restorePrefixes(raw, body, tokens.map(render).join(""));
+      }
       case "paragraph":
       case "heading":
-      case "blockquote":
-      case "list_item":
       case "strong":
       case "em":
       case "del":

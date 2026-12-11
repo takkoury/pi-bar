@@ -59,7 +59,8 @@ export function parseStatus(output: string): GitStatus {
   return status;
 }
 
-type RemoteState = "cached" | "fetching" | "fresh" | "stale";
+type Comparison = "cached" | "fresh" | "stale";
+type RemoteState = Comparison | "fetching";
 export interface GitSnapshot extends GitStatus {
   kind: "loading" | "repo" | "not-repo" | "error";
   repo: string;
@@ -83,6 +84,16 @@ interface Upstream {
   destination: string;
   root: string;
 }
+
+interface FetchTarget extends Upstream {
+  state: RemoteState;
+  nextFetch: number;
+  failures: number;
+}
+
+// Only a resolved mapping permits a fetch. A transient lookup failure keeps the existing backoff.
+type UpstreamLookup = Upstream | Comparison | "unverified";
+
 const FETCH_INTERVAL_MS = 180_000;
 const MAX_FETCH_BACKOFF_MS = 1_800_000;
 const FETCH_TIMEOUT_MS = 15_000;
@@ -129,10 +140,9 @@ export class GitMonitor {
   private fetchController: AbortController | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private refreshPromise: Promise<void> | null = null;
+  private refreshPending = false;
   private fetchPromise: Promise<void> | null = null;
-  private target: Upstream | null = null;
-  private nextFetch = 0;
-  private failures = 0;
+  private target: FetchTarget | null = null;
   private lastCheck = -Infinity;
   private stopped = false;
   private disposePromise: Promise<void> | null = null;
@@ -158,19 +168,32 @@ export class GitMonitor {
   /** Event bursts are throttled; the five-second poll also catches external edits and user bash. */
   refresh(force = false): Promise<void> {
     if (this.stopped) return Promise.resolve();
-    if (this.refreshPromise) return this.refreshPromise;
+    if (this.refreshPromise) {
+      // A branch change or completed fetch can invalidate the in-flight status.
+      this.refreshPending ||= force;
+      return this.refreshPromise;
+    }
     if (!force && this.clock() - this.lastCheck < REFRESH_THROTTLE_MS) return Promise.resolve();
-    this.lastCheck = this.clock();
-    this.refreshPromise = this.readLocal()
-      .catch(() => {
-        if (this.stopped) return;
-        this.snapshot = { ...this.snapshot, localStale: true, kind: this.snapshot.root ? "repo" : "error" };
-        this.changed();
-      })
-      .finally(() => {
-        this.refreshPromise = null;
-      });
+    this.refreshPromise = this.refreshLocal();
     return this.refreshPromise;
+  }
+
+  private async refreshLocal(): Promise<void> {
+    try {
+      do {
+        this.refreshPending = false;
+        this.lastCheck = this.clock();
+        try {
+          await this.readLocal();
+        } catch {
+          if (this.stopped) return;
+          this.snapshot = { ...this.snapshot, localStale: true, kind: this.snapshot.root ? "repo" : "error" };
+          this.changed();
+        }
+      } while (this.refreshPending && !this.stopped);
+    } finally {
+      this.refreshPromise = null;
+    }
   }
 
   private async readLocal(): Promise<void> {
@@ -182,12 +205,14 @@ export class GitMonitor {
       if (rootResult.killed || !/not a git repository|must be run in a work tree/i.test(rootResult.stderr)) {
         throw new Error("Git work tree unavailable");
       }
-      this.setTarget(null);
+      this.setTarget("cached");
       this.snapshot = { ...emptyGit(this.cwd), kind: "not-repo" };
       this.changed();
       return;
     }
     const root = rootResult.stdout.replace(/[\r\n]+$/, "");
+    // A fetch finishing during this read only makes the next comparison fresh.
+    const freshAtRead = this.target?.state === "fresh";
     const result = await this.runner(
       root,
       ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
@@ -196,84 +221,72 @@ export class GitMonitor {
     if (this.stopped) return;
     if (result.code !== 0 || result.killed) throw new Error("Git status unavailable");
     const status = parseStatus(result.stdout);
-    // Resolve the upstream's actual remote/refspec, never assume origin or matching branch names.
-    let target: Upstream | null = null;
-    if (status.upstream) {
-      const ref = await this.runner(
-        root,
-        [
-          "for-each-ref",
-          "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
-          `refs/heads/${status.branch}`,
-        ],
-        signal,
-      );
-      if (this.stopped) return;
-      const [remote, source, destination] = ref.stdout.trimEnd().split("\0");
-      if (ref.code === 0 && !ref.killed && remote && source?.startsWith("refs/") && destination?.startsWith("refs/")) {
-        target = {
-          key: JSON.stringify([root, status.branch, remote, source, destination]),
-          root,
-          remote,
-          source,
-          destination,
-        };
-      }
-    }
-    this.setTarget(target);
+    const upstream = await this.resolveUpstream(root, status);
+    if (this.stopped) return;
+    const remoteState = this.setTarget(upstream, freshAtRead);
     this.snapshot = {
       ...status,
       kind: "repo",
       root,
       repo: basename(root),
       localStale: false,
-      remoteState: status.upstream && !target ? "stale" : this.snapshot.remoteState,
+      remoteState,
     };
+    // A pending branch change can make this mapping obsolete. Let the next read decide.
+    if (!this.refreshPending && typeof upstream !== "string") this.maybeFetch();
     this.changed();
-    this.maybeFetch();
   }
 
-  private setTarget(target: Upstream | null): void {
-    if (this.target?.key === target?.key) return;
+  private async resolveUpstream(root: string, { branch, upstream }: GitStatus): Promise<UpstreamLookup> {
+    if (!upstream) return "cached";
+    const ref = await this.runner(
+      root,
+      ["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", `refs/heads/${branch}`],
+      this.controller.signal,
+    );
+    if (ref.code !== 0 || ref.killed) {
+      const previous = this.snapshot;
+      const unchanged = previous.root === root && previous.branch === branch && previous.upstream === upstream;
+      return unchanged ? "unverified" : "stale";
+    }
+    const [remote, source, destination] = ref.stdout.replace(/\r?\n$/, "").split("\0");
+    if (!remote || !source?.startsWith("refs/") || !destination?.startsWith("refs/")) return "stale";
+    if (remote === ".") return "fresh";
+    if (!this.fetchEnabled) return "cached";
+    if (!destination.startsWith("refs/remotes/")) return "stale";
+    return { key: JSON.stringify([root, branch, remote, source, destination]), root, remote, source, destination };
+  }
+
+  private setTarget(upstream: UpstreamLookup, freshAtRead = false): RemoteState {
+    if (upstream === "unverified") return "stale";
+    if (typeof upstream !== "string" && this.target?.key === upstream.key) {
+      const { state } = this.target;
+      return state === "fresh" && !freshAtRead ? "cached" : state;
+    }
     this.fetchController?.abort();
-    this.target = target;
-    this.nextFetch = this.failures = 0;
-    this.snapshot = { ...this.snapshot, remoteState: "cached" };
+    if (typeof upstream === "string") {
+      this.target = null;
+      return upstream;
+    }
+    this.target = { ...upstream, state: "cached", nextFetch: 0, failures: 0 };
+    return "cached";
   }
 
   private maybeFetch(): void {
     const target = this.target;
-    if (this.stopped || !target || this.fetchPromise || this.clock() < this.nextFetch) return;
-    if (!this.fetchEnabled && target.remote !== ".") return;
-    // A local upstream needs no network fetch and must never be rewritten.
-    if (target.remote === ".") {
-      this.snapshot = { ...this.snapshot, remoteState: "fresh" };
-      this.nextFetch = this.clock() + FETCH_INTERVAL_MS;
-      this.changed();
-      return;
-    }
-    // Only remote-tracking refs are ours to refresh; every other namespace is read-only.
-    if (!target.destination.startsWith("refs/remotes/")) {
-      this.snapshot = { ...this.snapshot, remoteState: "stale" };
-      this.nextFetch = this.clock() + FETCH_INTERVAL_MS;
-      this.changed();
-      return;
-    }
+    if (this.stopped || !target || this.fetchPromise || this.clock() < target.nextFetch) return;
     this.fetchController = new AbortController();
     const signal = this.fetchController.signal;
-    this.snapshot = { ...this.snapshot, remoteState: this.failures ? "stale" : "fetching" };
-    this.changed();
+    target.state = target.failures ? "stale" : "fetching";
+    this.snapshot = { ...this.snapshot, remoteState: target.state };
     this.fetchPromise = this.fetchUpstream(target, signal).finally(() => {
       this.fetchPromise = null;
       this.fetchController = null;
-      if (!this.stopped) {
-        // Schedule after a possibly ongoing local refresh has completed.
-        void (this.refreshPromise ?? Promise.resolve()).then(() => this.refresh(true));
-      }
+      void this.refresh(true);
     });
   }
 
-  private async fetchUpstream(target: Upstream, signal: AbortSignal): Promise<void> {
+  private async fetchUpstream(target: FetchTarget, signal: AbortSignal): Promise<void> {
     let ok = false;
     try {
       const result = await this.runner(target.root, fetchArgs(target), signal, FETCH_TIMEOUT_MS);
@@ -281,10 +294,11 @@ export class GitMonitor {
     } catch {
       // Preserve cached comparison on failure.
     }
-    if (this.stopped || signal.aborted || this.target?.key !== target.key) return;
-    this.failures = ok ? 0 : this.failures + 1;
-    this.nextFetch = this.clock() + (ok ? FETCH_INTERVAL_MS : fetchBackoff(this.failures));
-    this.snapshot = { ...this.snapshot, remoteState: ok ? "fresh" : "stale" };
+    if (this.stopped || signal.aborted || this.target !== target) return;
+    target.failures = ok ? 0 : target.failures + 1;
+    target.nextFetch = this.clock() + (ok ? FETCH_INTERVAL_MS : fetchBackoff(target.failures));
+    target.state = ok ? "fresh" : "stale";
+    this.snapshot = { ...this.snapshot, remoteState: ok ? "cached" : "stale" };
     this.changed();
   }
 

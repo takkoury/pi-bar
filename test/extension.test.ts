@@ -401,6 +401,44 @@ test("on is idempotent; old footer disposal cannot detach a new installation", a
   assert.equal(h.state().subscriptions, 1);
 });
 
+test("a failed task entry write still stops the footer clock and reports the error", async (t) => {
+  const h = footerHarness(t);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  await h.emit("session_start");
+  await h.emit("agent_start");
+  const working = h.state().renders;
+  t.mock.timers.tick(1000);
+  assert.equal(h.state().renders, working + 1);
+
+  h.pi.appendEntry = () => {
+    throw new Error("session write failed");
+  };
+  await assert.rejects(h.emit("agent_settled", { aborted: false }), /session write failed/);
+  const settled = h.state().renders;
+  t.mock.timers.tick(1000);
+  assert.equal(h.state().renders, settled);
+});
+
+test("tasks settle while the footer is off, and only the new footer reads the updated session", async (t) => {
+  const h = footerHarness(t);
+  await h.emit("session_start");
+  const original = h.state().footer!;
+  h.rows();
+  await h.run("off");
+  await h.emit("turn_start");
+  await h.emit("message_end", { message: assistant({ durationMs: 2000 }) });
+  await h.emit("agent_settled", { aborted: false });
+  assert.equal(h.entries.at(-1)?.type, "custom");
+  assert.equal(h.state().statsReads, 1);
+
+  h.setTokens(20000);
+  await h.run("on");
+  assert.match(h.rows()![1], /20k▰+ 500k 4%.*✓ done.*50tk\/s/);
+  original.invalidate();
+  h.rows();
+  assert.equal(h.state().statsReads, 2);
+});
+
 test("statistics cache avoids rescanning history until its inputs change", async (t) => {
   const h = footerHarness(t);
   await h.emit("session_start");

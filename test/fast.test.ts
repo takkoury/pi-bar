@@ -114,6 +114,15 @@ test("a follow-up restored to the editor can be edited and resubmitted after rel
   assert.deepEqual(next.request(), { model: next.model.id, service_tier: "priority" });
 });
 
+test("removing /fast from a restored follow-up opts out and keeps the queue stamp out of history", async () => {
+  const h = harness();
+  await h.send("ordinary prompt");
+  const edited = h.queue.shift()!.slice("/fast ".length);
+  h.emit("turn_start");
+  assert.deepEqual(h.user(edited), { message: { role: "user", content: "ordinary prompt" } });
+  assert.equal(h.request(), undefined);
+});
+
 test("a queued one-shot delivered on another provider is persisted as plain user text", async () => {
   const h = harness();
   await h.send("first line\n  second line");

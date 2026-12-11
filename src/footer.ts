@@ -2,15 +2,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { Component } from "@earendil-works/pi-tui";
 import { FAST_STATUS } from "./codex.ts";
 import { GitMonitor } from "./git.ts";
-import { sessionUsage, TASK_ENTRY, TaskTracker } from "./metrics.ts";
+import { sessionUsage, TASK_ENTRY, TaskTracker, type TaskSnapshot } from "./metrics.ts";
 import { renderFooter, type FooterData } from "./render.ts";
-
-interface ActiveFooter extends Pick<Component, "invalidate" | "render"> {
-  refreshGit(force?: boolean): void;
-  requestRender(): void;
-  syncClock(): void;
-  dispose(): void;
-}
 
 interface StatsCache {
   leafId: string | null;
@@ -19,93 +12,87 @@ interface StatsCache {
   data: Pick<FooterData, "usage" | "context">;
 }
 
+// Redrawing the clock or Git status must not rescan the session history.
+function readStats(ctx: ExtensionContext, cached?: StatsCache): StatsCache {
+  const { sessionManager, model } = ctx;
+  const leafId = sessionManager.getLeafId();
+  const sessionId = sessionManager.getSessionId();
+  if (cached && cached.leafId === leafId && cached.sessionId === sessionId && cached.model === model) return cached;
+
+  const usage = ctx.getContextUsage();
+  return {
+    leafId,
+    sessionId,
+    model,
+    data: {
+      usage: sessionUsage(sessionManager.getEntries()),
+      context: {
+        tokens: usage?.tokens ?? null,
+        capacity: usage?.contextWindow ?? model?.contextWindow ?? 0,
+      },
+    },
+  };
+}
+
+function shouldPulse(task: TaskSnapshot): boolean {
+  return (
+    process.env.PI_STATUSLINE_NO_ANIMATION !== "1" &&
+    task.state === "working" &&
+    Math.floor((task.elapsedMs ?? 0) / 1000) % 2 === 1
+  );
+}
+
+interface ActiveFooter extends Component {
+  refreshGit(force?: boolean): void;
+  update(): void;
+  dispose(): void;
+}
+
 export default function registerFooter(pi: ExtensionAPI): void {
-  let ctx: ExtensionContext | undefined;
+  // Task history belongs to the session, including periods with /footer off.
+  const task = new TaskTracker();
   let footer: ActiveFooter | undefined;
   let closing: Promise<void> = Promise.resolve();
   let enabled = true;
-  let stats: StatsCache | undefined;
-  const task = new TaskTracker();
 
-  const changed = () => {
-    footer?.requestRender();
-  };
-  const getStats = (context: ExtensionContext): StatsCache["data"] => {
-    const leafId = context.sessionManager.getLeafId();
-    const sessionId = context.sessionManager.getSessionId();
-    if (!stats || leafId !== stats.leafId || context.model !== stats.model || sessionId !== stats.sessionId) {
-      const usage = context.getContextUsage();
-      stats = {
-        leafId,
-        sessionId,
-        model: context.model,
-        data: {
-          usage: sessionUsage(context.sessionManager.getEntries()),
-          context: {
-            tokens: usage?.tokens ?? null,
-            capacity: usage?.contextWindow ?? context.model?.contextWindow ?? 0,
-          },
-        },
-      };
-    }
-    return stats.data;
-  };
-
-  const install = (context: ExtensionContext) => {
-    ctx = context;
-    context.ui.setFooter((tui, _theme, footerData) => {
-      let disposed = false;
+  function install(ctx: ExtensionContext) {
+    ctx.ui.setFooter((tui, _theme, footerData) => {
+      let stats: StatsCache | undefined;
       let timer: ReturnType<typeof setInterval> | undefined;
+      let disposed = false;
       const requestRender = () => {
         if (!disposed) tui.requestRender();
       };
-      const git = new GitMonitor(context.cwd, requestRender, {
+      const git = new GitMonitor(ctx.cwd, requestRender, {
         fetchEnabled: !/^(1|true|yes|on)$/i.test(process.env.PI_OFFLINE ?? ""),
       });
-      const unsubscribe = footerData.onBranchChange(() => {
-        void git.refresh(true);
-      });
-      const stopClock = () => {
-        clearInterval(timer);
-        timer = undefined;
-      };
-      // Each installed footer owns its subscriptions, timer and Git process lifetime.
+      const refreshGit = (force = false) => void git.refresh(force);
+      const unsubscribe = footerData.onBranchChange(() => refreshGit(true));
+
       const instance: ActiveFooter = {
-        refreshGit(force) {
-          void git.refresh(force);
-        },
-        requestRender,
-        syncClock() {
-          if (disposed || !task.isWorking) {
-            stopClock();
-            return;
-          }
-          if (timer) return;
-          timer = setInterval(requestRender, 1_000);
-          timer.unref();
-        },
-        dispose() {
+        refreshGit,
+        update() {
           if (disposed) return;
-          disposed = true;
-          unsubscribe();
-          stopClock();
-          if (footer === instance) footer = undefined;
-          closing = Promise.allSettled([closing, git.dispose()]).then(() => {});
+          if (!task.isWorking) {
+            clearInterval(timer);
+            timer = undefined;
+          } else if (!timer) {
+            timer = setInterval(requestRender, 1_000);
+            timer.unref();
+          }
+          requestRender();
         },
         invalidate() {
-          if (!disposed) stats = undefined;
+          stats = undefined;
         },
-        render(width: number): string[] {
-          if (disposed || !ctx) return ["", ""];
+        render(width) {
+          if (disposed) return ["", ""];
           const snapshot = task.snapshot();
-          const pulse =
-            process.env.PI_STATUSLINE_NO_ANIMATION !== "1" &&
-            snapshot.state === "working" &&
-            Math.floor((snapshot.elapsedMs ?? 0) / 1000) % 2 === 1;
+          stats = readStats(ctx, stats);
           return renderFooter(
             {
               git: git.snapshot,
-              ...getStats(ctx),
+              ...stats.data,
               provider: ctx.model?.provider ?? "",
               model: ctx.model?.id ?? "no model",
               fast: footerData.getExtensionStatuses().has(FAST_STATUS),
@@ -114,76 +101,73 @@ export default function registerFooter(pi: ExtensionAPI): void {
             },
             width,
             ctx.ui.theme,
-            pulse,
+            shouldPulse(snapshot),
           );
+        },
+        dispose() {
+          if (disposed) return;
+          disposed = true;
+          unsubscribe();
+          clearInterval(timer);
+          if (footer === instance) footer = undefined;
+          closing = Promise.allSettled([closing, git.dispose()]).then(() => {});
         },
       };
       footer = instance;
       git.start();
-      instance.syncClock();
+      instance.update();
       return instance;
     });
-  };
+  }
 
-  pi.on("session_start", (_event, context) => {
-    if (context.mode !== "tui") return;
-    stats = undefined;
-    task.restore(context.sessionManager.getBranch());
-    if (enabled) install(context);
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    task.restore(ctx.sessionManager.getBranch());
+    if (enabled) install(ctx);
   });
   pi.on("session_shutdown", async () => {
     footer?.dispose();
     await closing;
-    ctx = undefined;
   });
-  const startTask = (context: ExtensionContext, modelRequest = false) => {
-    if (context.mode !== "tui") return;
-    ctx = context;
-    if (modelRequest) task.requestStart();
-    else task.start();
-    footer?.syncClock();
-    changed();
+
+  const startTask = (_event: unknown, ctx: ExtensionContext) => {
+    if (ctx.mode !== "tui") return;
+    task.start();
+    footer?.update();
   };
-  pi.on("before_agent_start", (_event, context) => startTask(context));
-  pi.on("agent_start", (_event, context) => startTask(context));
-  pi.on("turn_start", (_event, context) => startTask(context, true));
-  pi.on("message_end", (event, context) => {
-    if (context.mode !== "tui") return;
-    ctx = context;
-    if (event.message.role === "assistant") task.response(event.message);
-    // Render is deferred by the TUI until the finalized message has been persisted.
-    stats = undefined;
-    changed();
+  pi.on("before_agent_start", startTask);
+  pi.on("agent_start", startTask);
+  pi.on("turn_start", (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    task.requestStart();
+    footer?.update();
   });
-  pi.on("tool_execution_end", (_event, context) => {
-    if (context.mode !== "tui") return;
-    footer?.refreshGit();
+
+  const refreshStats = () => {
+    footer?.invalidate();
+    footer?.update();
+  };
+  pi.on("message_end", ({ message }, ctx) => {
+    if (ctx.mode !== "tui") return;
+    if (message.role === "assistant") task.response(message);
+    // Pi persists the finalized message before the deferred render.
+    refreshStats();
   });
-  pi.on("agent_settled", (event, context) => {
-    if (context.mode !== "tui") return;
-    ctx = context;
-    const result = task.settle(event.aborted);
-    footer?.syncClock();
+  pi.on("tool_execution_end", () => footer?.refreshGit());
+  // Retries and queued continuations can still follow agent_end.
+  pi.on("agent_settled", ({ aborted }, ctx) => {
+    if (ctx.mode !== "tui") return;
+    const result = task.settle(aborted);
+    // Stop the clock even if Pi cannot persist the task entry.
+    refreshStats();
     if (result) pi.appendEntry(TASK_ENTRY, result);
-    stats = undefined;
     footer?.refreshGit(true);
-    changed();
   });
-  // agent_end is deliberately NOT used: recovery and queued continuations may still follow it.
-  pi.on("session_tree", (_event, context) => {
-    if (context.mode !== "tui") return;
-    ctx = context;
-    task.restore(context.sessionManager.getBranch());
-    footer?.syncClock();
-    stats = undefined;
-    changed();
+  pi.on("session_tree", (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    task.restore(ctx.sessionManager.getBranch());
+    refreshStats();
   });
-  const refreshStats = (_event: unknown, context: ExtensionContext) => {
-    if (context.mode !== "tui") return;
-    ctx = context;
-    stats = undefined;
-    changed();
-  };
   pi.on("session_compact", refreshStats);
   pi.on("session_compact_failed", refreshStats);
   pi.on("model_select", refreshStats);
@@ -191,22 +175,21 @@ export default function registerFooter(pi: ExtensionAPI): void {
 
   pi.registerCommand("footer", {
     description: "Toggle the pi-bar footer, or explicitly turn it on | off",
-    handler: async (args, context) => {
-      if (context.mode !== "tui") {
-        if (context.hasUI) context.ui.notify("The pi-bar footer requires interactive terminal mode.", "info");
+    handler: async (args, ctx) => {
+      if (ctx.mode !== "tui") {
+        if (ctx.hasUI) ctx.ui.notify("The pi-bar footer requires interactive terminal mode.", "info");
         return;
       }
       const action = args.trim() || (enabled ? "off" : "on");
       if (action === "off") {
         enabled = false;
-        // Pi disposes the old footer when replacing it. If another extension has
-        // already replaced ours, leave theirs installed.
-        if (footer) context.ui.setFooter(undefined);
+        // Pi disposes our footer on replacement. Leave another extension's footer alone.
+        if (footer) ctx.ui.setFooter(undefined);
       } else if (action === "on") {
         enabled = true;
-        if (!footer) install(context);
+        if (!footer) install(ctx);
       } else {
-        context.ui.notify("/footer [on|off]", "info");
+        ctx.ui.notify("/footer [on|off]", "info");
       }
     },
   });

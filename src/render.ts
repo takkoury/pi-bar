@@ -119,13 +119,17 @@ const clipText = (text: string, columns: number, ellipsis = "…"): string =>
 const widthOf = (parts: Parts): number => visibleWidth(parts.map((part) => part.text).join(""));
 const normalizeColumns = (columns: number): number => (Number.isFinite(columns) ? Math.max(0, Math.floor(columns)) : 0);
 const segment = (text: string, tone: Tone = "text"): Segment => ({ text, tone });
-const variant = (parts: Parts): Variant => ({ parts, width: widthOf(parts) });
 const metric = (count: number, label: string, tone: Tone): Parts => [segment(`${count} ${label}`, tone)];
 
 function joinGroups(groups: Parts[], separator = " │ "): Parts {
   return groups
     .filter((group) => group.length)
     .flatMap((group, index) => (index ? [segment(separator, "separator"), ...group] : group));
+}
+
+function variant(...groups: Parts[]): Variant {
+  const parts = groups.length === 1 ? groups[0] : joinGroups(groups);
+  return { parts, width: widthOf(parts) };
 }
 
 export function formatNumber(value: number): string {
@@ -146,65 +150,57 @@ export function formatDuration(ms: number, style: "clock" | "units" = "clock"): 
 
 const contextTone = (percent: number): Tone => (percent >= 90 ? "red" : percent >= 70 ? "amber" : "blue");
 
+function upstreamDifference({ upstream, ahead, behind }: GitSnapshot): Parts {
+  if (!upstream) return [segment("no upstream", "dim")];
+  if (ahead === null || behind === null) return [segment("upstream unknown", "amber")];
+  if (!ahead && !behind) return [segment("synced", "dim")];
+  return joinGroups(
+    [ahead ? metric(ahead, "ahead", "blue") : [], behind ? metric(behind, "behind", "amber") : []],
+    " · ",
+  );
+}
+
 function gitVariants(data: GitSnapshot): Variants {
   const repo = cleanText(data.repo);
-  const branch = cleanText(data.branch);
-  const identity = (short = false): Parts =>
-    joinGroups([
-      [segment(short ? clipText(repo, 9) : repo)],
-      ...(data.kind === "repo" ? [[segment(short ? clipText(branch, 14) : branch)]] : []),
-    ]);
+  const shortRepo = [segment(clipText(repo, 9))];
   if (data.kind !== "repo") {
-    const label =
-      data.kind === "loading" ? "checking Git…" : data.kind === "not-repo" ? "not a Git repo" : "Git unavailable";
-    const tone = data.kind === "error" ? "amber" : "dim";
-    return [
-      variant(joinGroups([identity(), [segment(label, tone)]])),
-      variant(data.kind === "error" ? [segment(label, tone)] : identity(true)),
-    ];
+    const labels = { loading: "checking Git…", "not-repo": "not a Git repo", error: "Git unavailable" };
+    const status = [segment(labels[data.kind], data.kind === "error" ? "amber" : "dim")];
+    return [variant([segment(repo)], status), variant(data.kind === "error" ? status : shortRepo)];
   }
 
-  const dirty: Parts[] = [];
-  if (data.conflicts) dirty.push(metric(data.conflicts, "conflicts", "red"));
-  if (data.modified) dirty.push(metric(data.modified, "modified", "amber"));
-  if (data.staged) dirty.push(metric(data.staged, "staged", "green"));
-  if (data.untracked) dirty.push(metric(data.untracked, "untracked", "amber"));
-  if (!dirty.length) dirty.push([segment("clean", "dim")]);
-  const compactDirty = data.conflicts
-    ? metric(data.conflicts, "conflicts", "red")
-    : data.dirtyFiles
-      ? metric(data.dirtyFiles, "dirty", "amber")
-      : [segment("clean", "dim")];
-
-  const difference: Parts[] = [];
-  if (!data.upstream) difference.push([segment("no upstream", "dim")]);
-  else if (data.ahead === null || data.behind === null) difference.push([segment("upstream unknown", "amber")]);
-  else {
-    if (data.ahead) difference.push(metric(data.ahead, "ahead", "blue"));
-    if (data.behind) difference.push(metric(data.behind, "behind", "amber"));
-    if (!data.ahead && !data.behind) difference.push([segment("synced", "dim")]);
-  }
-  const remote: Parts =
-    !data.upstream || data.remoteState === "fresh"
-      ? []
-      : [segment(data.remoteState === "stale" ? "remote stale" : "remote cached", "amber")];
-  const local: Parts = data.localStale ? [segment("status stale", "amber")] : [];
-  const warnings = joinGroups([data.conflicts ? compactDirty : [], local, remote], " · ");
-  const summary = warnings.length ? warnings : data.dirtyFiles ? compactDirty : [];
+  const branch = cleanText(data.branch);
   const shortBranch = [segment(clipText(branch, 14))];
-  const warning = data.conflicts ? compactDirty : local.length ? local : remote;
-  const comparison = joinGroups([remote, ...difference], " · ");
-  const noUpstream = data.upstream ? [] : difference;
-  const fullIdentity = identity();
-  const shortIdentity = identity(true);
+  const fullIdentity = joinGroups([[segment(repo)], [segment(branch)]]);
+  const shortIdentity = joinGroups([shortRepo, shortBranch]);
+  const conflicts = data.conflicts ? metric(data.conflicts, "conflicts", "red") : [];
+  const changes = [conflicts];
+  if (data.modified) changes.push(metric(data.modified, "modified", "amber"));
+  if (data.staged) changes.push(metric(data.staged, "staged", "green"));
+  if (data.untracked) changes.push(metric(data.untracked, "untracked", "amber"));
+  const details = joinGroups(changes, " · ");
+  const clean = [segment("clean", "dim")];
+  const dirty = data.dirtyFiles ? metric(data.dirtyFiles, "dirty", "amber") : [];
+  const compact = data.conflicts ? conflicts : data.dirtyFiles ? dirty : clean;
+
+  const difference = upstreamDifference(data);
+  const remote: Parts = [];
+  if (data.upstream && data.remoteState !== "fresh") {
+    remote.push(segment(data.remoteState === "stale" ? "remote stale" : "remote cached", "amber"));
+  }
+  const local: Parts = data.localStale ? [segment("status stale", "amber")] : [];
+  // Order matters: at the smallest widths there may be room for just one warning.
+  const warnings = [conflicts, local, remote].filter((parts) => parts.length);
+  const summary = warnings.length ? joinGroups(warnings, " · ") : dirty;
+  const comparison = joinGroups([remote, difference], " · ");
   return [
-    variant(joinGroups([fullIdentity, local, joinGroups(dirty, " · "), comparison])),
-    variant(joinGroups([fullIdentity, local, compactDirty, comparison])),
-    variant(joinGroups([shortIdentity, local, compactDirty, comparison])),
-    variant(joinGroups([shortIdentity, summary, ...noUpstream])),
-    variant(joinGroups([shortBranch, summary])),
-    variant(joinGroups([shortBranch, warning])),
-    variant(warning.length ? warning : shortBranch),
+    variant(fullIdentity, local, details.length ? details : clean, comparison),
+    variant(fullIdentity, local, compact, comparison),
+    variant(shortIdentity, local, compact, comparison),
+    variant(shortIdentity, summary, data.upstream ? [] : difference),
+    variant(shortBranch, summary),
+    variant(shortBranch, warnings[0] ?? []),
+    variant(warnings[0] ?? shortBranch),
   ];
 }
 
@@ -227,14 +223,17 @@ function usageVariants(data: FooterData): Variants {
   const known = tokens !== null && Number.isFinite(tokens) && tokens >= 0 && validCapacity;
   const percent = known ? (tokens / capacity) * 100 : 0;
   const tone = known ? contextTone(percent) : "dim";
+  const used = known ? formatNumber(tokens) : "?";
+  const limit = validCapacity ? formatNumber(capacity) : "?";
+  const percentage = known ? `${Math.round(percent)}%` : "?%";
   const context = (cells: number): Parts => {
-    const filled = known ? Math.round((Math.max(0, Math.min(100, percent)) * cells) / 100) : 0;
+    const filled = Math.round((Math.min(100, percent) * cells) / 100);
     return [
-      segment(known ? formatNumber(tokens) : "?", tone),
+      segment(used, tone),
       segment("▰".repeat(filled), tone),
       segment("▰".repeat(cells - filled), "track"),
-      segment(` ${validCapacity ? formatNumber(capacity) : "?"}`, "dim"),
-      segment(` ${known ? Math.round(percent) : "?"}%`, tone),
+      segment(` ${limit}`, "dim"),
+      segment(` ${percentage}`, tone),
     ];
   };
   const io = [
@@ -245,14 +244,15 @@ function usageVariants(data: FooterData): Variants {
   const cache =
     data.usage.cache === null ? [] : [segment("cache ", "dim"), segment(`${Math.round(data.usage.cache)}%`)];
   const cost = [segment(`$${data.usage.cost.toFixed(3)}`)];
+  const compact = context(6);
   return [
-    variant(joinGroups([context(8), io, cache, cost])),
-    variant(joinGroups([context(6), io, cache, cost])),
-    variant(joinGroups([context(6), io, cost])),
-    variant(joinGroups([context(6), io])),
-    variant(context(6)),
+    variant(context(8), io, cache, cost),
+    variant(compact, io, cache, cost),
+    variant(compact, io, cost),
+    variant(compact, io),
+    variant(compact),
     variant(context(4)),
-    variant([segment(`${known ? Math.round(percent) : "?"}%`, tone)]),
+    variant([segment(percentage, tone)]),
   ];
 }
 
@@ -273,10 +273,10 @@ function taskVariants(task: TaskSnapshot) {
   const rate = [segment(hasSpeed ? `${Math.round(speed)}tk/s` : "—", hasSpeed ? "lavender" : "dim")];
   const elapsed = variant(joinGroups([symbol, time], " "));
   const compact = [elapsed];
-  if (task.state === "error" || task.state === "aborted") compact.unshift(variant(joinGroups([status, time])));
+  if (task.state === "error" || task.state === "aborted") compact.unshift(variant(status, time));
   else if (hasSpeed) compact.unshift(variant(joinGroups([symbol, time, rate], " ")));
   return {
-    full: variant(joinGroups([status, joinGroups([time, rate], " ")])),
+    full: variant(status, joinGroups([time, rate], " ")),
     compact,
     minimum: [elapsed, iconOnly],
     iconOnly,

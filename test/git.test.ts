@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { GitMonitor, parseStatus } from "../src/git.ts";
 import type { GitRunner } from "../src/git-process.ts";
 
@@ -92,6 +93,76 @@ test("scoped fetch uses only the configured upstream and disables side effects",
   }
 });
 
+test("forced refreshes share one follow-up without fetching the previous branch's upstream", async (t) => {
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let fetches = 0;
+  const repo = repositoryRunner({
+    fetch: async () => {
+      fetches++;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  let reads = 0;
+  const monitor = new GitMonitor("/repo", () => {}, {
+    runner: async (cwd, args, signal) => {
+      if (!args.includes("status")) return repo(cwd, args, signal);
+      if (++reads === 1) {
+        reading.resolve();
+        await release.promise;
+        return { code: 0, stdout: headers, stderr: "" };
+      }
+      return { code: 0, stdout: "# branch.head next\0? new-file\0", stderr: "" };
+    },
+  });
+  t.after(() => monitor.dispose());
+  const first = monitor.refresh();
+  await reading.promise;
+  const forced = monitor.refresh(true);
+  const repeated = monitor.refresh(true);
+  release.resolve();
+  await Promise.all([first, forced, repeated]);
+  assert.equal(fetches, 0);
+  assert.equal(reads, 2);
+  assert.equal(monitor.snapshot.branch, "next");
+  assert.equal(monitor.snapshot.untracked, 1);
+});
+
+for (const success of [true, false]) {
+  test(`fetch ${success ? "success" : "failure"} during status, followed by a failed re-read`, async (t) => {
+    const finishFetch = Promise.withResolvers<void>();
+    let reads = 0;
+    const repo = repositoryRunner({
+      fetch: async () => {
+        await finishFetch.promise;
+        return { code: success ? 0 : 1, stdout: "", stderr: "" };
+      },
+    });
+    const monitor = new GitMonitor("/repo", () => {}, {
+      runner: async (cwd, args, signal) => {
+        if (!args.includes("status")) return repo(cwd, args, signal);
+        if (++reads === 2) {
+          // This comparison was taken before the fetch finished.
+          finishFetch.resolve();
+          await setImmediate();
+        }
+        if (reads === 3) return { code: 1, stdout: "", stderr: "busy" };
+        return { code: 0, stdout: reads < 4 ? headers : headers.replace("-4", "-7"), stderr: "" };
+      },
+    });
+    t.after(() => monitor.dispose());
+    await monitor.refresh();
+    await monitor.refresh(true);
+    assert.equal(reads, 3);
+    assert.equal(monitor.snapshot.localStale, true);
+    assert.equal(monitor.snapshot.behind, 4);
+    assert.equal(monitor.snapshot.remoteState, success ? "cached" : "stale");
+    await monitor.refresh(true);
+    assert.equal(monitor.snapshot.behind, 7);
+    assert.equal(monitor.snapshot.remoteState, success ? "fresh" : "stale");
+  });
+}
+
 test("background fetch starts once, retains stale counts on failure, backs off, then recovers", async () => {
   const interval = 180_000;
   let now = 0,
@@ -135,6 +206,44 @@ test("background fetch starts once, retains stale counts on failure, backs off, 
   } finally {
     await monitor.dispose();
   }
+});
+
+test("temporary upstream lookup failures preserve backoff and never trigger a fetch", async (t) => {
+  let now = 0;
+  let fetches = 0;
+  let unavailable = false;
+  const repo = repositoryRunner({
+    status: () => headers + (unavailable ? "? local-change\0" : ""),
+    fetch: async () => {
+      fetches++;
+      return { code: 1, stdout: "", stderr: "offline" };
+    },
+  });
+  const monitor = new GitMonitor("/repo", () => {}, {
+    clock: () => now,
+    runner: async (cwd, args, signal) => {
+      if (unavailable && args.includes("for-each-ref")) return { code: -1, stdout: "", stderr: "", killed: true };
+      return repo(cwd, args, signal);
+    },
+  });
+  t.after(() => monitor.dispose());
+  await monitor.refresh();
+  await waitFor(() => monitor.snapshot.remoteState === "stale");
+  now = 5_000;
+  unavailable = true;
+  await monitor.refresh(true);
+  assert.equal(monitor.snapshot.untracked, 1);
+  assert.equal(monitor.snapshot.remoteState, "stale");
+  unavailable = false;
+  await monitor.refresh(true);
+  assert.equal(fetches, 1);
+  now = 180_000;
+  unavailable = true;
+  await monitor.refresh(true);
+  assert.equal(fetches, 1);
+  unavailable = false;
+  await monitor.refresh(true);
+  assert.equal(fetches, 2);
 });
 
 test("no fetch outside repositories, without upstream, or with a local upstream", async () => {

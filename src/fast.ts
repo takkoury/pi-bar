@@ -1,35 +1,56 @@
+import type { UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CODEX_PROVIDER, FAST_ICON, FAST_STATUS } from "./codex.ts";
 
-const PREFIX = "/fast ";
+const FAST_PREFIX = "/fast ";
 // The editable user queue carries only text. A Markdown definition distinguishes
 // our submissions from literal /fast text and survives dequeuing followed by /reload.
 const queueStamp = (ctx: ExtensionContext) => `\n\n[pi-bar-fast-${ctx.sessionManager.getSessionId()}]: <>`;
 
+function decodeQueuedPrompt(message: UserMessage, stamp: string): { fast: boolean; message: UserMessage } | undefined {
+  // Pi puts the prompt in the first text block, followed by any attachments.
+  const { content } = message;
+  const text = typeof content === "string" ? content : content[0]?.type === "text" ? content[0].text : undefined;
+  if (!text?.includes(stamp)) return;
+
+  // Removing /fast in the editor opts out. In either case keep the stamp out of history.
+  const fast = text.startsWith(FAST_PREFIX);
+  const prompt = (fast ? text.slice(FAST_PREFIX.length) : text).replaceAll(stamp, "");
+  return {
+    fast,
+    message: {
+      ...message,
+      content: typeof content === "string" ? prompt : [{ type: "text", text: prompt }, ...content.slice(1)],
+    },
+  };
+}
+
+function requireCodex(ctx: ExtensionContext): boolean {
+  if (ctx.model?.provider === CODEX_PROVIDER) return true;
+  ctx.ui.notify("Fast mode requires the openai-codex provider.", "warning");
+  return false;
+}
+
 export default function registerFast(pi: ExtensionAPI): void {
-  let enabled = false;
-  let fastForPrompt = false;
+  let sessionFast = false;
+  let oneShotFast = false;
   let firstUserInTurn = true;
 
   const updateStatus = (ctx: ExtensionContext) => {
-    if (ctx.hasUI)
-      ctx.ui.setStatus(FAST_STATUS, enabled && ctx.model?.provider === CODEX_PROVIDER ? FAST_ICON : undefined);
+    if (!ctx.hasUI) return;
+    const showFast = sessionFast && ctx.model?.provider === CODEX_PROVIDER;
+    ctx.ui.setStatus(FAST_STATUS, showFast ? FAST_ICON : undefined);
   };
-  const supportsFast = (ctx: ExtensionContext) => {
-    if (ctx.model?.provider === CODEX_PROVIDER) return true;
-    ctx.ui.notify("Fast mode requires the openai-codex provider.", "warning");
-    return false;
-  };
-  const setEnabled = (ctx: ExtensionContext, value: boolean) => {
-    enabled = value;
+  const setSessionFast = (ctx: ExtensionContext, enabled: boolean) => {
+    sessionFast = enabled;
     updateStatus(ctx);
     ctx.ui.notify(`Codex Fast ${enabled ? "on" : "off"}.`, "info");
   };
 
   pi.registerShortcut("f3", {
     description: "Toggle Codex Fast for subsequent requests",
-    handler: async (ctx) => {
-      if (supportsFast(ctx)) setEnabled(ctx, !enabled);
+    handler: (ctx) => {
+      if (requireCodex(ctx)) setSessionFast(ctx, !sessionFast);
     },
   });
   pi.registerCommand("fast", {
@@ -39,52 +60,43 @@ export default function registerFast(pi: ExtensionAPI): void {
       const stamp = queueStamp(ctx);
       const prompt = args.replaceAll(stamp, "");
       const action = prompt.trim();
-      if (action === "off") return setEnabled(ctx, false);
-      if (!supportsFast(ctx)) return;
-      if (action === "on") return setEnabled(ctx, true);
+      if (action === "off") return setSessionFast(ctx, false);
+      if (!requireCodex(ctx)) return;
+      if (action === "on") return setSessionFast(ctx, true);
       if (!action) {
         ctx.ui.notify("/fast <prompt> | /fast on | /fast off", "info");
         return;
       }
-      pi.sendUserMessage(PREFIX + prompt + stamp, { deliverAs: "followUp", expandPromptTemplates: false });
+      pi.sendUserMessage(FAST_PREFIX + prompt + stamp, { deliverAs: "followUp", expandPromptTemplates: false });
     },
   });
 
   pi.on("turn_start", () => {
+    // A tool continuation or retry has no new user messages and keeps the previous tier.
     firstUserInTurn = true;
   });
   pi.on("message_end", ({ message }, ctx) => {
     if (message.role !== "user") return;
-    const { content } = message;
-    const first = typeof content === "string" ? content : content[0];
-    const text = typeof first === "string" ? first : first?.type === "text" ? first.text : "";
-    const stamp = queueStamp(ctx);
-    const stamped = text.includes(stamp);
-    const owned = stamped && text.startsWith(PREFIX);
-    // No new user message: tool turns/retries retain the previous tier. With
-    // followUpMode=all, one ordinary prompt makes the whole batch ordinary.
-    fastForPrompt = (firstUserInTurn || fastForPrompt) && owned && ctx.model?.provider === CODEX_PROVIDER;
+    const queued = decodeQueuedPrompt(message, queueStamp(ctx));
+    const wantsFast = queued?.fast === true && ctx.model?.provider === CODEX_PROVIDER;
+    // With followUpMode=all, every user message in the batch must opt in.
+    oneShotFast = firstUserInTurn ? wantsFast : oneShotFast && wantsFast;
     firstUserInTurn = false;
-    if (!stamped) return;
-    const prompt = (owned ? text.slice(PREFIX.length) : text).replaceAll(stamp, "");
-    return {
-      message: {
-        ...message,
-        content: typeof content === "string" ? prompt : [{ type: "text" as const, text: prompt }, ...content.slice(1)],
-      },
-    };
+    if (queued) return { message: queued.message };
   });
   pi.on("before_provider_request", ({ payload }, ctx) => {
-    if ((!enabled && !fastForPrompt) || ctx.model?.provider !== CODEX_PROVIDER) return;
+    if (!sessionFast && !oneShotFast) return;
+    if (ctx.model?.provider !== CODEX_PROVIDER) return;
     if (!payload || typeof payload !== "object" || !("model" in payload) || payload.model !== ctx.model.id) return;
     return { ...payload, service_tier: "priority" };
   });
   pi.on("agent_settled", () => {
-    fastForPrompt = false;
+    oneShotFast = false;
   });
   pi.on("model_select", (_event, ctx) => updateStatus(ctx));
   pi.on("session_shutdown", (_event, ctx) => {
-    enabled = fastForPrompt = false;
+    sessionFast = false;
+    oneShotFast = false;
     updateStatus(ctx);
   });
 }
