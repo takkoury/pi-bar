@@ -51,6 +51,7 @@ export const example = (): FooterData => ({
   context: { tokens: 182000, capacity: 500000 },
   provider: "openai-codex",
   fast: false,
+  persistent: false,
   model: "gpt-5.4",
   thinking: "high",
   task: { state: "working", elapsedMs: 12000, speed: 42 },

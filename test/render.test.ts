@@ -3,7 +3,7 @@ import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { parseColor, styleText, visibleWidth } from "@earendil-works/pi-tui";
-import { formatDuration, formatNumber, renderFooter, type FooterData } from "../src/render.ts";
+import { formatDuration, formatNumber, persistentBorder, renderFooter, type FooterData } from "../src/render.ts";
 import { example } from "./fixtures.ts";
 
 const theme = (appearance: "dark" | "light", mode: "truecolor" | "256color" = "truecolor") =>
@@ -88,6 +88,34 @@ test("the persistent Fast badge stays with the Codex model when the provider pre
   assert.equal(textRows(data)[0][1], "[codex]⚡gpt-5.4 [high]");
   assert.equal(textRows(data, 60)[0][1], "⚡gpt-5.4 [high]");
   assert.equal(textRows({ ...data, provider: "openai" })[0][1], "[openai] gpt-5.4 [high]");
+});
+
+test("Persistent replaces the thinking level and shares the editor color in both layouts", () => {
+  const data = { ...example(), model: "gpt-6.3-astra", persistent: true };
+  assert.equal(textRows(data)[0][1], "[codex] gpt-6.3-astra [persistent]");
+  for (const appearance of ["dark", "light"] as const) {
+    const color = appearance === "dark" ? "#5cb7ff" : "#3863ca";
+    assert.ok(contrast(color, palettes[appearance].background) >= 4.5);
+    expectColor(renderFooter(data, 160, theme(appearance))[0], "persistent", color);
+    for (const mode of ["truecolor", "256color"] as const) {
+      const current = theme(appearance, mode);
+      assert.ok(renderFooter(data, 160, current)[0].includes(persistentBorder(current, "persistent")));
+      assert.ok(renderFooter(data, 25, current)[0].includes(persistentBorder(current, "♾️")));
+    }
+  }
+  data.fast = true;
+  assert.equal(textRows(data)[0][1], "[codex]⚡gpt-6.3-astra [persistent]");
+  assert.equal(textRows(data, 60)[0][1], "⚡gpt-6.3-astra [persistent]");
+  assert.equal(textRows(data, 36)[0][1], "⚡gpt-6.3-astra [persistent]");
+  assert.equal(textRows(data, 35)[0][1], "⚡gpt-6.3-astra♾️");
+  assert.equal(textRows(data, 25)[0][1], "⚡gpt-6.3-astra♾️");
+  assert.equal(textRows(data, 20)[0][1], "⚡gpt-6.3…♾️");
+  for (let width = 0; width <= 25; width++) {
+    assert.ok(visibleWidth(renderFooter(data, width, theme("dark"))[0]) <= width);
+  }
+  assert.equal(textRows({ ...data, model: "gpt-6.2-astra" })[0][1], "[codex]⚡gpt-6.2-astra [high]");
+  assert.equal(textRows({ ...data, provider: "openai" })[0][1], "[openai] gpt-6.3-astra [persistent]");
+  assert.equal(textRows({ ...data, provider: "other" })[0][1], "[other] gpt-6.3-astra [high]");
 });
 
 test("context, model and token totals preserve literal brackets and single spaces", () => {

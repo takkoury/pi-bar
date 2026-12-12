@@ -27,7 +27,7 @@ function decodeQueuedPrompt(message: UserMessage, stamp: string): { fast: boolea
 
 function requireCodex(ctx: ExtensionContext): boolean {
   if (ctx.model?.provider === CODEX_PROVIDER) return true;
-  ctx.ui.notify("Fast mode requires the openai-codex provider.", "warning");
+  ctx.ui.notify("Fast requires the openai-codex provider.", "warning");
   return false;
 }
 

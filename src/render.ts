@@ -1,11 +1,22 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { parseColor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { CODEX_PROVIDER, FAST_ICON } from "./codex.ts";
+import { CODEX_PROVIDER, FAST_ICON, PERSISTENT_ICON, supportsPersistent } from "./codex.ts";
 import type { GitSnapshot } from "./git.ts";
 import type { TaskSnapshot, UsageTotals } from "./metrics.ts";
 
-type Tone = "text" | "value" | "dim" | "separator" | "blue" | "lavender" | "green" | "amber" | "red" | "track";
+type Tone =
+  | "text"
+  | "value"
+  | "dim"
+  | "separator"
+  | "blue"
+  | "lavender"
+  | "persistent"
+  | "green"
+  | "amber"
+  | "red"
+  | "track";
 interface Segment {
   text: string;
   tone: Tone | "thinking";
@@ -29,6 +40,7 @@ export interface FooterData {
   provider: string;
   model: string;
   fast: boolean;
+  persistent: boolean;
   thinking: string;
   task: TaskSnapshot;
 }
@@ -47,6 +59,7 @@ const taskStyles = {
 const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 // Blue encodes capacity, purple computation; green/amber/red encode status.
+// Persistent uses the light and dark ends of Segoe UI Emoji's ♾️ gradient.
 // Background stays owned by the terminal/pi theme.
 const palettes = {
   dark: {
@@ -56,6 +69,7 @@ const palettes = {
     separator: "#505b6b",
     blue: "#98bce5",
     lavender: "#c2abe7",
+    persistent: "#5cb7ff",
     green: "#9ac9b3",
     amber: "#e3b574",
     red: "#e68f91",
@@ -68,6 +82,7 @@ const palettes = {
     separator: "#94a0ac",
     blue: "#376ba2",
     lavender: "#77549b",
+    persistent: "#3863ca",
     green: "#34715c",
     amber: "#996019",
     red: "#b2434e",
@@ -86,6 +101,10 @@ const indexedColors = {
   dark: { ...colors.dark, value: parseColor(250) },
   light: { ...colors.light, value: parseColor(240) },
 };
+
+export function persistentBorder(theme: Theme, text: string): string {
+  return theme.style(text, { fg: colors[theme.appearance].persistent });
+}
 
 /** Untrusted repo/model/status names must not inject terminal escapes or extra rows. */
 const cleanText = (text: string): string =>
@@ -186,17 +205,27 @@ function gitVariants(data: GitSnapshot): Variants {
   ];
 }
 
-function modelVariants(data: FooterData): [Variant, Variant, Variant] {
+function modelVariants(data: FooterData) {
   const codex = data.provider === CODEX_PROVIDER;
   const provider = codex ? "codex" : cleanText(data.provider);
   const fast = codex && data.fast;
   const prefix = provider ? `[${provider}]${fast ? "" : " "}` : "";
   const model = cleanText(data.model || "no model");
-  const thinking = segment(cleanText(data.thinking), "thinking");
+  const persistent = data.persistent && supportsPersistent(data.provider, data.model);
+  const thinking = persistent ? segment("persistent", "persistent") : segment(cleanText(data.thinking), "thinking");
   const level = [segment(" [", "dim"), thinking, segment("]", "dim")];
   const name = segment(model, model === "no model" ? "dim" : "text");
   const label = fast ? [segment(FAST_ICON, "amber"), name] : [name];
-  return [variant([segment(prefix, "dim"), ...label, ...level]), variant([...label, ...level]), variant(label)];
+  const suffix = persistent ? [segment(PERSISTENT_ICON, "persistent")] : [];
+  const details = variant([...label, ...level]);
+  return {
+    full: variant([segment(prefix, "dim"), ...details.parts]),
+    compact: [details, variant([...label, ...suffix])],
+    clipName(columns: number) {
+      const available = columns - widthOf(suffix);
+      return available < 0 ? clip(label, columns) : [...clip(label, available), ...suffix];
+    },
+  };
 }
 
 function usageVariants(data: FooterData) {
@@ -291,18 +320,18 @@ function fitPair(leftOptions: Variant[], rightOptions: Variant[], columns: numbe
 
 function identityRow(data: FooterData, columns: number): Pair {
   const git = gitVariants(data.git);
-  const [full, thinking, name] = modelVariants(data);
+  const model = modelVariants(data);
   const essential = git[git.length - 1];
   // Provider is a wide-layout detail. Never bring it back just because Git got shorter.
-  const pair = fitPair([git[0]], [full], columns) ?? fitPair(git, [thinking, name], columns);
+  const pair = fitPair([git[0]], [model.full], columns) ?? fitPair(git, model.compact, columns);
   if (pair) return pair;
 
   const budget = columns - essential.width - MIN_PAIR_GAP;
-  if (budget >= 8) return { left: essential.parts, right: clip(name.parts, budget) };
+  if (budget >= 8) return { left: essential.parts, right: model.clipName(budget) };
   if (data.git.conflicts || data.git.kind === "error" || data.git.localStale || data.git.remoteState === "stale") {
     return { left: clip(essential.parts, columns), right: [] };
   }
-  return { left: [], right: clip(name.parts, columns) };
+  return { left: [], right: model.clipName(columns) };
 }
 
 function activityRow(data: FooterData, columns: number): Pair {
