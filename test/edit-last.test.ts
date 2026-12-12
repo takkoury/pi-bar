@@ -8,7 +8,7 @@ function harness() {
   const sm = SessionManager.inMemory();
   let command: Parameters<ExtensionAPI["registerCommand"]>[1];
   let shortcut: Parameters<ExtensionAPI["registerShortcut"]>[1];
-  const state = { editor: "", idle: true, pending: false, cancelled: false, commandName: "pi-bar-edit-last" };
+  const state = { editor: "", idle: true, pending: false, cancelled: false, commandName: "edit-last" };
   const notices: string[] = [];
   const targets: string[] = [];
   const ctx = {
@@ -28,10 +28,12 @@ function harness() {
   const pi: Partial<ExtensionAPI> = {
     registerCommand(name, options) {
       assert.equal(name, state.commandName);
+      assert.equal(options.description, "编辑上一轮请求");
       command = options;
     },
     registerShortcut(key, options) {
       assert.equal(key, "f2");
+      assert.equal(options.description, "编辑上一轮请求");
       shortcut = options;
     },
     getCommands: () => [
@@ -42,7 +44,7 @@ function harness() {
       },
     ],
     sendUserMessage(text, options) {
-      assert.equal(text, "/pi-bar-edit-last");
+      assert.equal(text, "/edit-last");
       assert.deepEqual(options, { expandPromptTemplates: true });
       dispatched = command.handler("", ctx);
     },
@@ -126,7 +128,7 @@ test("command collision and cancelled navigation do not submit any prompt", asyn
   h.state.commandName += ":1";
   await h.press();
   assert.deepEqual(h.targets, []);
-  h.state.commandName = "pi-bar-edit-last";
+  h.state.commandName = "edit-last";
   h.state.cancelled = true;
   await h.press();
   assert.deepEqual(h.targets, [id]);

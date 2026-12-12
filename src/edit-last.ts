@@ -1,8 +1,8 @@
 import type { UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 
-const command = "pi-bar-edit-last";
-const description = "修改当前分支的上一条提问";
+const command = "edit-last";
+const description = "编辑上一轮请求";
 
 function isUserPrompt(entry: SessionEntry): entry is SessionMessageEntry & { message: UserMessage } {
   return entry.type === "message" && entry.message.role === "user";
@@ -36,12 +36,12 @@ export default function registerEditLast(pi: ExtensionAPI): void {
       }
       const target = ctx.sessionManager.getBranch().findLast(isUserPrompt);
       if (!target) {
-        ctx.ui.notify("当前分支还没有用户提问。", "info");
+        ctx.ui.notify("当前分支还没有用户请求。", "info");
         return;
       }
       const { content } = target.message;
       if (typeof content !== "string" && content.some((block) => block.type !== "text")) {
-        ctx.ui.notify("上一条提问包含附件，无法完整放回输入框；会话位置未变。", "warning");
+        ctx.ui.notify("上一轮请求包含附件，无法完整放回输入框；会话位置未变。", "warning");
         return;
       }
       // Pi 1.7 ignores navigation to the current leaf. Keep its workaround for prompts interrupted before a reply.
