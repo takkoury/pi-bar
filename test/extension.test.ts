@@ -115,7 +115,7 @@ function footerHarness(t: TestContext, session = testSession(t)) {
     },
   });
   Object.assign(ctx.ui, {
-    theme: { appearance: "dark", style: (text: string) => text },
+    theme: { appearance: "dark", style: (text: string) => text, getThinkingBorderColor: () => (text: string) => text },
     setFooter(factory: FooterFactory | undefined) {
       footer?.dispose?.();
       footer = factory?.(

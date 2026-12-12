@@ -10,6 +10,10 @@ const theme = (appearance: "dark" | "light", mode: "truecolor" | "256color" = "t
   ({
     appearance,
     getColorMode: () => mode,
+    getThinkingBorderColor: (level) => (text) => {
+      const index = ["off", "minimal", "low", "medium", "high", "xhigh", "max"].indexOf(level);
+      return styleText(text, { fg: parseColor((appearance === "dark" ? 100 : 30) + index) }, mode);
+    },
     style: (text: string, options: Parameters<Theme["style"]>[1]) =>
       styleText(text, options as Parameters<typeof styleText>[1], mode),
   }) as Theme;
@@ -124,9 +128,9 @@ test("all widths, states and palettes render exactly two bounded rows", () => {
           assert.ok(visibleWidth(row) <= columns);
           assert.doesNotMatch(row, /[\r\n]/);
           const parts = splitRow(row);
-          // Only a working rate may use leading spaces inside a group.
+          // Only a working rate may use padding inside a group.
           for (const part of parts) {
-            const label = state === "working" ? part.replace(/(?: {1,3}\d+tk\/s| {7}—)$/, "") : part;
+            const label = state === "working" ? part.replace(/(?: {1,3}\d+tk\/s| {4}— {3})$/, "") : part;
             assert.doesNotMatch(label.trimStart(), / {2}/);
           }
           if (parts.length === 2) assert.equal(visibleWidth(row), columns);
@@ -199,7 +203,7 @@ test("the 88-column layout keeps the working clock and usage in place while seco
   data.usage = { input: 672700, output: 86100, cache: 100, cost: 21.49 };
   const usage = "89.1k ▰▰▰▰ 272k 33% │ ↑672.7k ↓86.1k │ cache 100% │ $21.490";
   for (const [seconds, speed, expected] of [
-    [5, null, "00:05       —"],
+    [5, null, "00:05    —   "],
     [58, 9, "00:58   9tk/s"],
     [59, 75, "00:59  75tk/s"],
     [60, 75, "01:00  75tk/s"],
@@ -226,6 +230,8 @@ test("compact task states keep the icon and time before dropping to just the ico
     assert.match(usage, /36%/);
     assert.equal(task, label);
   }
+  data.task.speed = null;
+  assert.equal(textRows(data, 60)[1][1], "● 02:13    —   ");
   data.task.state = "done";
   assert.equal(textRows(data, 30)[1][1], "✓ 02m13s");
   for (const [state, icon] of [
@@ -314,7 +320,7 @@ test("task time and throughput have distinct colors in both themes; unavailable 
         const row = renderFooter(data, 160, theme(appearance))[1];
         const time = state === "working" ? "05:24" : "05m24s";
         const hasSpeed = speed !== null && (state === "working" || state === "done");
-        const rate = hasSpeed ? `${speed}tk/s` : "—";
+        const rate = hasSpeed ? `${speed}tk/s` : state === "working" ? "   —   " : "—";
         expectColor(row, time, palette.value);
         expectColor(row, state === "working" ? rate.padStart(7) : rate, hasSpeed ? palette.lavender : palette.dim);
       }
@@ -429,38 +435,28 @@ test("capacity limits and ordinary metrics stay neutral while context usage foll
   }
 });
 
-test("thinking levels use the approved progressive purple ramp with neutral brackets in both themes", () => {
-  const levels = [
-    ["off", "#9aa6b5", "#5e6c7c"],
-    ["minimal", "#aaa4b3", "#706779"],
-    ["low", "#b4a6c7", "#705c86"],
-    ["medium", "#bba5da", "#704e99"],
-    ["high", "#c5a3ed", "#6d3dad"],
-    ["xhigh", "#d0a6ff", "#6627bf"],
-    ["max", "#e0baff", "#5912cc"],
-  ] as const;
+test("thinking levels use Pi's editor border colors with neutral brackets in both themes", () => {
+  const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
   for (const appearance of ["dark", "light"] as const) {
     const palette = palettes[appearance];
     const data = example();
     data.provider = "anthropic";
     data.model = "claude-opus-4-6-with-an-extra-long-model-name";
-    let previousContrast = 0;
-    for (const [level, dark, light] of levels) {
-      const hex = appearance === "dark" ? dark : light;
-      const ratio = contrast(hex, palette.background);
-      assert.ok(ratio >= 4.5 && ratio > previousContrast, `${appearance}: ${level}`);
-      previousContrast = ratio;
+    const current = theme(appearance);
+    const indexed = theme(appearance, "256color");
+    for (const level of levels) {
       data.thinking = level;
+      assert.ok(renderFooter(data, 160, indexed)[0].includes(indexed.getThinkingBorderColor(level)(level)));
       for (const columns of [80, 100, 160, 240]) {
-        const row = renderFooter(data, columns, theme(appearance))[0];
+        const row = renderFooter(data, columns, current)[0];
         const label = splitRow(row)[1];
         assert.ok(label);
+        assert.ok(row.includes(current.getThinkingBorderColor(level)(level)));
         if (label.startsWith("[anthropic] ")) expectColor(row, "[anthropic] ", palette.dim);
         expectColor(row, data.model, palette.text);
         expectColor(row, " [", palette.dim);
-        expectColor(row, level, hex);
         expectColor(row, "]", palette.dim);
-        assert.equal(row, renderFooter(data, columns, theme(appearance), true)[0]);
+        assert.equal(row, renderFooter(data, columns, current, true)[0]);
         assert.ok(label.endsWith(` [${level}]`));
         assert.ok(visibleWidth(row) <= columns);
       }

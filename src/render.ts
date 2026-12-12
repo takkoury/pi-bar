@@ -5,21 +5,10 @@ import { CODEX_PROVIDER, FAST_ICON } from "./codex.ts";
 import type { GitSnapshot } from "./git.ts";
 import type { TaskSnapshot, UsageTotals } from "./metrics.ts";
 
-type Tone =
-  | "text"
-  | "value"
-  | "dim"
-  | "separator"
-  | "blue"
-  | "lavender"
-  | "green"
-  | "amber"
-  | "red"
-  | "track"
-  | `thinking-${"minimal" | "low" | "medium" | "high" | "xhigh" | "max"}`;
+type Tone = "text" | "value" | "dim" | "separator" | "blue" | "lavender" | "green" | "amber" | "red" | "track";
 interface Segment {
   text: string;
-  tone: Tone;
+  tone: Tone | "thinking";
   pulse?: boolean;
 }
 type Parts = Segment[];
@@ -46,6 +35,7 @@ export interface FooterData {
 
 const MIN_PAIR_GAP = 4;
 const WORKING_RATE_WIDTH = "100tk/s".length;
+const PENDING_RATE = "—".padStart(Math.ceil(WORKING_RATE_WIDTH / 2)).padEnd(WORKING_RATE_WIDTH);
 const taskStyles = {
   working: ["●", "blue"],
   done: ["✓", "green"],
@@ -54,14 +44,7 @@ const taskStyles = {
   idle: ["○", "dim"],
 } as const satisfies Record<TaskSnapshot["state"], readonly [string, Tone]>;
 
-const thinkingTones = new Map<string, Tone>([
-  ["minimal", "thinking-minimal"],
-  ["low", "thinking-low"],
-  ["medium", "thinking-medium"],
-  ["high", "thinking-high"],
-  ["xhigh", "thinking-xhigh"],
-  ["max", "thinking-max"],
-]);
+const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 // Blue encodes capacity, purple computation; green/amber/red encode status.
 // Background stays owned by the terminal/pi theme.
@@ -77,12 +60,6 @@ const palettes = {
     amber: "#e3b574",
     red: "#e68f91",
     track: "#444d5a",
-    "thinking-minimal": "#aaa4b3",
-    "thinking-low": "#b4a6c7",
-    "thinking-medium": "#bba5da",
-    "thinking-high": "#c5a3ed",
-    "thinking-xhigh": "#d0a6ff",
-    "thinking-max": "#e0baff",
   },
   light: {
     text: "#293445",
@@ -95,12 +72,6 @@ const palettes = {
     amber: "#996019",
     red: "#b2434e",
     track: "#bbc7d3",
-    "thinking-minimal": "#706779",
-    "thinking-low": "#705c86",
-    "thinking-medium": "#704e99",
-    "thinking-high": "#6d3dad",
-    "thinking-xhigh": "#6627bf",
-    "thinking-max": "#5912cc",
   },
 } satisfies Record<"dark" | "light", Record<Tone, string>>;
 const colors = Object.fromEntries(
@@ -128,7 +99,7 @@ const clipText = (text: string, columns: number, ellipsis = "…"): string =>
   stripVTControlCharacters(truncateToWidth(text, columns, ellipsis));
 const widthOf = (parts: Parts): number => visibleWidth(parts.map((part) => part.text).join(""));
 const normalizeColumns = (columns: number): number => (Number.isFinite(columns) ? Math.max(0, Math.floor(columns)) : 0);
-const segment = (text: string, tone: Tone = "text"): Segment => ({ text, tone });
+const segment = (text: string, tone: Segment["tone"] = "text"): Segment => ({ text, tone });
 const metric = (count: number, label: string, tone: Tone): Parts => [segment(`${count} ${label}`, tone)];
 
 function joinGroups(groups: Parts[], separator = " │ "): Parts {
@@ -221,8 +192,8 @@ function modelVariants(data: FooterData): [Variant, Variant, Variant] {
   const fast = codex && data.fast;
   const prefix = provider ? `[${provider}]${fast ? "" : " "}` : "";
   const model = cleanText(data.model || "no model");
-  const thinking = cleanText(data.thinking);
-  const level = [segment(" [", "dim"), segment(thinking, thinkingTones.get(thinking) ?? "dim"), segment("]", "dim")];
+  const thinking = segment(cleanText(data.thinking), "thinking");
+  const level = [segment(" [", "dim"), thinking, segment("]", "dim")];
   const name = segment(model, model === "no model" ? "dim" : "text");
   const label = fast ? [segment(FAST_ICON, "amber"), name] : [name];
   return [variant([segment(prefix, "dim"), ...label, ...level]), variant([...label, ...level]), variant(label)];
@@ -279,9 +250,10 @@ function taskVariants(task: TaskSnapshot) {
   ];
   const { speed } = task;
   const hasSpeed = speed !== null && Number.isFinite(speed) && (working || task.state === "done");
-  const speedText = hasSpeed ? `${Math.round(speed)}tk/s` : "—";
+  let speedText = hasSpeed ? `${Math.round(speed)}tk/s` : "—";
   // Keep the clock anchored while the first response arrives and the rate changes.
-  const rate = [segment(working ? speedText.padStart(WORKING_RATE_WIDTH) : speedText, hasSpeed ? "lavender" : "dim")];
+  if (working) speedText = hasSpeed ? speedText.padStart(WORKING_RATE_WIDTH) : PENDING_RATE;
+  const rate = [segment(speedText, hasSpeed ? "lavender" : "dim")];
   const elapsed = variant(joinGroups([symbol, time], " "));
   const compact = [elapsed];
   if (task.state === "error" || task.state === "aborted") compact.unshift(variant(status, time));
@@ -347,7 +319,16 @@ export function renderFooter(data: FooterData, columns: number, theme: Theme, pu
   columns = normalizeColumns(columns);
   const palette = (theme.getColorMode?.() === "256color" ? indexedColors : colors)[theme.appearance];
   const paint = (parts: Parts) =>
-    parts.map((part) => theme.style(part.text, { fg: palette[part.tone], dim: Boolean(part.pulse && pulse) })).join("");
+    parts
+      .map(({ text, tone, pulse: animated }) => {
+        if (tone === "thinking") {
+          const level = thinkingLevels.find((value) => value === text);
+          if (level) return theme.getThinkingBorderColor(level)(text);
+          tone = "dim";
+        }
+        return theme.style(text, { fg: palette[tone], dim: Boolean(animated && pulse) });
+      })
+      .join("");
   return [identityRow(data, columns), activityRow(data, columns)].map(({ left, right }) => {
     const gap = right.length ? " ".repeat(Math.max(0, columns - widthOf(left) - widthOf(right))) : "";
     return truncateToWidth(paint(left) + gap + paint(right), columns, "");
