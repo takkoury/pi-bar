@@ -503,8 +503,15 @@ test("number formatting uses compact, stable units", () => {
   for (const [value, expected] of [
     [0, "0"],
     [999, "999"],
+    [999.4, "999"],
+    [999.5, "1k"],
+    [1000, "1k"],
     [1200, "1.2k"],
     [182000, "182k"],
+    [999_949, "999.9k"],
+    [999_950, "1M"],
+    [999_999, "1M"],
+    [1_000_000, "1M"],
     [1500000, "1.5M"],
   ] as const) {
     assert.equal(formatNumber(value), expected);

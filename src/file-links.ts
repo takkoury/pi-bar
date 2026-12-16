@@ -26,6 +26,21 @@ const wslHref: ToHref = (absolute) => {
   return pathToFileURL(path, { windows: true }).href;
 };
 
+// Reuse successful wslpath conversions across redraws. fileHref still checks the file on every render.
+export function cacheWslHrefs(convert: ToHref, limit = 512): ToHref {
+  const urls = new Map<string, string>();
+  return (absolute) => {
+    const cached = urls.get(absolute);
+    if (cached) return cached;
+    const href = convert(absolute);
+    if (href) {
+      if (urls.size >= limit) urls.delete(urls.keys().next().value!);
+      urls.set(absolute, href);
+    }
+    return href;
+  };
+}
+
 function fileHref(path: string, cwd: string, toHref: ToHref): string | undefined {
   const drivePath = /^[a-z]:[\\/]/i.test(path);
   if (
@@ -167,11 +182,14 @@ export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nat
 }
 
 export default function fileLinks(pi: ExtensionAPI) {
-  const toHref =
-    process.platform === "linux" && process.env.WSL_DISTRO_NAME && process.env.WT_SESSION ? wslHref : nativeHref;
+  let toHref = nativeHref;
   let cwd: string | undefined;
   pi.on("session_start", (_event, ctx) => {
     cwd = ctx.mode === "tui" ? ctx.cwd : undefined;
+    toHref =
+      cwd && process.platform === "linux" && process.env.WSL_DISTRO_NAME && process.env.WT_SESSION
+        ? cacheWslHrefs(wslHref)
+        : nativeHref;
   });
   pi.registerMarkdownTransformer(
     (source, { isStreaming }) =>

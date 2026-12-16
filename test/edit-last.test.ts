@@ -28,12 +28,12 @@ function harness() {
   const pi: Partial<ExtensionAPI> = {
     registerCommand(name, options) {
       assert.equal(name, state.commandName);
-      assert.equal(options.description, "编辑上一轮请求");
+      assert.equal(options.description, "Edit the last prompt");
       command = options;
     },
     registerShortcut(key, options) {
       assert.equal(key, "f2");
-      assert.equal(options.description, "编辑上一轮请求");
+      assert.equal(options.description, "Edit the last prompt");
       shortcut = options;
     },
     getCommands: () => [

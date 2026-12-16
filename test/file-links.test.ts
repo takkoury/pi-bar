@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
 import { Markdown, type MarkdownTheme, setCapabilityOverrides } from "@earendil-works/pi-tui";
-import register, { linkLocalFiles } from "../src/file-links.ts";
+import register, { cacheWslHrefs, linkLocalFiles } from "../src/file-links.ts";
 
 function project(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), "pi-bar-links-"));
@@ -70,6 +70,29 @@ test("bare prose performs no file probes; explicit paths and quoted extensionles
     stat.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+test("WSL redraws retry failed conversions, reuse absolute paths and recheck deleted files", (t) => {
+  const { cwd, href } = project(t);
+  let calls = 0;
+  const convert = cacheWslHrefs((path) => (++calls === 1 ? undefined : pathToFileURL(path).href));
+  const render = (label: string) => linkLocalFiles(label, cwd, convert);
+  assert.equal(render("README.md"), "README.md");
+  assert.equal(render("README.md"), `[README.md](<${href("README.md")}>)`);
+  assert.equal(render("./README.md:2"), `[./README.md:2](<${href("README.md")}>)`);
+  rmSync(join(cwd, "README.md"));
+  assert.equal(render("README.md"), "README.md");
+  assert.equal(calls, 2);
+});
+
+test("WSL conversion cache evicts the oldest path at capacity", () => {
+  let calls = 0;
+  const convert = cacheWslHrefs((path) => `file://${path}/${++calls}`, 2);
+  assert.equal(convert("/a"), "file:///a/1");
+  assert.equal(convert("/b"), "file:///b/2");
+  assert.equal(convert("/c"), "file:///c/3");
+  assert.equal(convert("/b"), "file:///b/2");
+  assert.equal(convert("/a"), "file:///a/4");
 });
 
 test("multiline quotes and lists preserve prefixes, line endings and fenced code", (t) => {

@@ -133,8 +133,10 @@ function variant(...groups: Parts[]): Variant {
 }
 
 export function formatNumber(value: number): string {
-  if (value < 1000) return String(Math.round(value));
-  if (value < 1_000_000) return `${Number((value / 1000).toFixed(1))}k`;
+  const units = Math.round(value);
+  if (units < 1000) return String(units);
+  const thousands = Number((value / 1000).toFixed(1));
+  if (thousands < 1000) return `${thousands}k`;
   return `${Number((value / 1_000_000).toFixed(1))}M`;
 }
 
