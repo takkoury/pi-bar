@@ -1,6 +1,7 @@
 {
   "name": "pi-bar",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A Git-aware footer for Pi, Codex Fast, Persistent for GPT-6.3 Astra, background task reminders, clickable local file paths, and a shortcut to edit the last prompt",

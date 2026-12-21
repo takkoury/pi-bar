@@ -172,3 +172,7 @@ Pi 会把从队列取回的提问与已有草稿合并。重发时，仅开头�
 ## 开发与贡献
 
 在仓库根目录执行 `pi -ne -e .` 可单独加载本地源码。依赖配置、模块说明和测试流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 许可
+
+本项目采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE) 许可。
