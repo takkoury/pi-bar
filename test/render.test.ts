@@ -104,18 +104,29 @@ test("Persistent replaces the thinking level and shares the editor color in both
     }
   }
   data.fast = true;
-  assert.equal(textRows(data)[0][1], "[codex]⚡gpt-6.3-astra [persistent]");
-  assert.equal(textRows(data, 60)[0][1], "⚡gpt-6.3-astra [persistent]");
-  assert.equal(textRows(data, 36)[0][1], "⚡gpt-6.3-astra [persistent]");
-  assert.equal(textRows(data, 35)[0][1], "⚡gpt-6.3-astra♾️");
-  assert.equal(textRows(data, 25)[0][1], "⚡gpt-6.3-astra♾️");
+  assert.equal(textRows({ ...data, model: "gpt-6.2-astra" })[0][1], "[codex]⚡gpt-6.2-astra [high]");
+  assert.equal(textRows({ ...data, provider: "openai" })[0][1], "[openai] gpt-6.3-astra [persistent]");
+  assert.equal(textRows({ ...data, provider: "other" })[0][1], "[other] gpt-6.3-astra [high]");
+});
+
+test("shrinking width hides the provider, then abbreviates Persistent before compacting Git", () => {
+  const data = { ...example(), model: "gpt-6.3-astra", persistent: true, fast: true };
+  const git = "atlas │ main │ 3 modified · 1 staged · 2 untracked · 2 ahead";
+  const details = "⚡gpt-6.3-astra [persistent]";
+  const compact = "⚡gpt-6.3-astra♾️";
+  assert.deepEqual(textRows(data, 99)[0], [git, `[codex]${details}`]);
+  assert.deepEqual(textRows(data, 98)[0], [git, details]);
+  assert.deepEqual(textRows(data, 92)[0], [git, details]);
+  assert.deepEqual(textRows(data, 91)[0], [git, compact]);
+  assert.deepEqual(textRows(data, 81)[0], [git, compact]);
+  assert.deepEqual(textRows(data, 80)[0], ["atlas │ main │ 5 dirty · 2 ahead", compact]);
+  assert.deepEqual(textRows(data, 36)[0], ["main │ 5 dirty", compact]);
+  assert.equal(textRows(data, 25)[0][1], compact);
   assert.equal(textRows(data, 20)[0][1], "⚡gpt-6.3…♾️");
   for (let width = 0; width <= 25; width++) {
     assert.ok(visibleWidth(renderFooter(data, width, theme("dark"))[0]) <= width);
   }
-  assert.equal(textRows({ ...data, model: "gpt-6.2-astra" })[0][1], "[codex]⚡gpt-6.2-astra [high]");
-  assert.equal(textRows({ ...data, provider: "openai" })[0][1], "[openai] gpt-6.3-astra [persistent]");
-  assert.equal(textRows({ ...data, provider: "other" })[0][1], "[other] gpt-6.3-astra [high]");
+  assert.deepEqual(textRows({ ...data, provider: "openai" }, 89)[0], [git, "gpt-6.3-astra♾️"]);
 });
 
 test("context, model and token totals preserve literal brackets and single spaces", () => {

@@ -220,9 +220,11 @@ function modelVariants(data: FooterData) {
   const label = fast ? [segment(FAST_ICON, "amber"), name] : [name];
   const suffix = persistent ? [segment(PERSISTENT_ICON, "persistent")] : [];
   const details = variant([...label, ...level]);
+  const full = variant([segment(prefix, "dim"), ...details.parts]);
+  const compact = variant([...label, ...suffix]);
   return {
-    full: variant([segment(prefix, "dim"), ...details.parts]),
-    compact: [details, variant([...label, ...suffix])],
+    wide: persistent ? [full, details] : [full],
+    compact: persistent ? [compact] : [details, compact],
     clipName(columns: number) {
       const available = columns - widthOf(suffix);
       return available < 0 ? clip(label, columns) : [...clip(label, available), ...suffix];
@@ -324,8 +326,8 @@ function identityRow(data: FooterData, columns: number): Pair {
   const git = gitVariants(data.git);
   const model = modelVariants(data);
   const essential = git[git.length - 1];
-  // Provider is a wide-layout detail. Never bring it back just because Git got shorter.
-  const pair = fitPair([git[0]], [model.full], columns) ?? fitPair(git, model.compact, columns);
+  // Keep the provider and spelled-out Persistent only while the full Git status fits.
+  const pair = fitPair([git[0]], model.wide, columns) ?? fitPair(git, model.compact, columns);
   if (pair) return pair;
 
   const budget = columns - essential.width - MIN_PAIR_GAP;

@@ -121,7 +121,7 @@ Pi 会把从队列取回的提问与已有草稿合并。重发时，仅开头�
 
 **推理等级**：Persistent 与固定 Thinking 等级互斥。开启期间锁定等级，暂停时解除锁定。关闭后恢复原等级，不改写 Pi 的默认设置。使用 `/thinking` 或默认快捷键 <kbd>Shift</kbd> + <kbd>Tab</kbd> 调整等级前，请先关闭 Persistent。
 
-**状态标识**：Thinking 等级与 Pi 默认输入框边框同色。开启 Persistent 后，两处同步变蓝，`[persistent]` 替代固定等级。与 Fast 同时启用时，宽屏显示 `⚡gpt-6.3-astra [persistent]`，窄屏显示 `⚡gpt-6.3-astra♾️`。
+**状态标识**：Thinking 等级与 Pi 默认输入框边框同色。开启 Persistent 后，两处同步变蓝，`[persistent]` 替代固定等级。终端变窄时，先隐藏服务商，再将 `[persistent]` 缩为 `♾️`，最后才精简 Git 信息。同时开启 Fast 时，模型名会保留闪电标记，如 `⚡gpt-6.3-astra♾️`。
 
 使用 Persistent 可能消耗更多额度。任务可提前完成，结束后不会自动重启。`/persistent off` 只关闭 Persistent；要中断当前任务，请按 <kbd>Esc</kbd>。
 
