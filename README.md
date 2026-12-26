@@ -74,8 +74,9 @@ pi install git:github.com/takkoury/pi-bar
 
 助手回复完成后，按住 <kbd>Ctrl</kbd> 单击路径即可打开文件。部分 macOS 终端使用 <kbd>Cmd</kbd>。
 
-- 相对路径以 Pi 的工作目录为基准。仅链接实际存在的文件，不递归搜索，不改写代码块或工具日志。
-- 支持 `src/footer.ts:42:3`、`src/footer.ts:42-70` 和 `src/footer.ts#L42-L70` 等位置标注。点击时打开文件，不自动跳行。
+- Pi 1.11.0 起，标准 Markdown 文件链接由 Pi 处理。开启 `markdown.showLinkUrls` 时，可看到原始相对路径和行号。旧版 Pi 由 pi-bar 补全链接。
+- pi-bar 还会链接正文和行内代码中的文件路径，并支持 `src/footer.ts:42:3`、`src/footer.ts:42-70` 和 `src/footer.ts#L42-L70` 等位置标注。点击时打开文件，不自动跳行。
+- 相对路径以 Pi 的工作目录为基准。pi-bar 只链接实际存在的文件，不递归搜索，不改写代码块或工具日志。在 Windows Terminal 中使用 WSL 时，pi-bar 会将文件路径转换为 Windows 地址。
 - 路径含空格时使用 Markdown 行内代码。终端需支持 OSC 8 并允许打开 `file://` 链接。
 
 ### 后台任务提醒

@@ -3,15 +3,21 @@ import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, Marked, type Token, type Tokens } from "@earendil-works/pi-tui";
 
 const markdown = new Marked();
 const bareFilenames = new Set(["LICENSE", "LICENCE", "README", "Makefile", "Dockerfile", "CHANGELOG", "COPYING"]);
-const locationSuffix = /(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L\d+)?)$/;
+const locationSuffix = /(?::\d+(?::\d+)?(?<range>-\d+(?::\d+)?)?|#L\d+(?:-L\d+)?)$/;
 
 type ToHref = (path: string) => string | undefined;
 const nativeHref: ToHref = (path) => pathToFileURL(path).href;
+
+// Pi 1.11 added file resolution after Markdown transforms. The hook exposes no resolver.
+function hasNativeFileLinks(version: string): boolean {
+  const [major, minor] = version.split(".", 2).map(Number);
+  return major > 1 || (major === 1 && minor >= 11 && !version.startsWith("1.11.0-"));
+}
 
 // Windows Terminal opens the URL on Windows, not inside the distro. wslpath
 // knows the actual drive mounts as well as the distro's local UNC share.
@@ -61,16 +67,22 @@ function fileHref(path: string, cwd: string, toHref: ToHref): string | undefined
   }
 }
 
-function fileResolver(cwd: string, toHref: ToHref): ToHref {
+function fileResolver(cwd: string, toHref: ToHref) {
   const checked = new Map<string, string | undefined>();
   function lookup(path: string) {
     if (!checked.has(path)) checked.set(path, fileHref(path, cwd, toHref));
     return checked.get(path);
   }
-  return (candidate) => {
-    const path = candidate.replace(locationSuffix, "");
-    // A literal #L suffix can be part of a filename. Prefer an exact match.
-    return candidate[path.length] === "#" ? (lookup(candidate) ?? lookup(path)) : lookup(path);
+  return (candidate: string, preferPi = false) => {
+    const suffix = locationSuffix.exec(candidate);
+    // Pi strips #L anchors even when the suffix belongs to the filename.
+    if (suffix?.[0].startsWith("#")) {
+      const exact = lookup(candidate);
+      if (exact) return exact;
+    }
+    // Leave standard Markdown targets intact for Pi, including its Show link URLs setting.
+    if (preferPi && !suffix?.groups?.range) return;
+    return lookup(suffix ? candidate.slice(0, suffix.index) : candidate);
   };
 }
 
@@ -108,8 +120,19 @@ function restorePrefixes(raw: string, body: string, linked: string): string {
   return lines.join("\n");
 }
 
-export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nativeHref): string {
-  const target = fileResolver(cwd, toHref);
+interface LinkOptions {
+  piVersion?: string;
+  windowsHref?: ToHref;
+}
+
+export function linkLocalFiles(
+  source: string,
+  cwd: string,
+  { piVersion = VERSION, windowsHref }: LinkOptions = {},
+): string {
+  const target = fileResolver(cwd, windowsHref ?? nativeHref);
+  const preferPi = !windowsHref && hasNativeFileLinks(piVersion);
+  const markdownTarget: ToHref = (path) => target(path, preferPi);
   function link(label: string, path: string): string {
     const href = target(path);
     return href ? `[${label}](<${href}>)` : label;
@@ -142,7 +165,7 @@ export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nat
           return path ? link(path, path) + word.slice(path.length) : word;
         });
       case "link":
-        return linkDestination(raw, token.href, target);
+        return linkDestination(raw, token.href, markdownTarget);
       case "table": {
         const { header, rows } = token as Tokens.Table;
         return rewrite(
@@ -182,18 +205,18 @@ export function linkLocalFiles(source: string, cwd: string, toHref: ToHref = nat
 }
 
 export default function fileLinks(pi: ExtensionAPI) {
-  let toHref = nativeHref;
+  let windowsHref: ToHref | undefined;
   let cwd: string | undefined;
   pi.on("session_start", (_event, ctx) => {
     cwd = ctx.mode === "tui" ? ctx.cwd : undefined;
-    toHref =
+    windowsHref =
       cwd && process.platform === "linux" && process.env.WSL_DISTRO_NAME && process.env.WT_SESSION
         ? cacheWslHrefs(wslHref)
-        : nativeHref;
+        : undefined;
   });
   pi.registerMarkdownTransformer(
     (source, { isStreaming }) =>
-      cwd && !isStreaming && getCapabilities().hyperlinks ? linkLocalFiles(source, cwd, toHref) : source,
+      cwd && !isStreaming && getCapabilities().hyperlinks ? linkLocalFiles(source, cwd, { windowsHref }) : source,
     { messageTypes: ["assistant"] },
   );
 }

@@ -6,8 +6,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { ExtensionAPI, ExtensionContext, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
-import { Markdown, type MarkdownTheme, setCapabilityOverrides } from "@earendil-works/pi-tui";
+import {
+  type ExtensionAPI,
+  type ExtensionContext,
+  getMarkdownTheme,
+  initTheme,
+  type MarkdownTransformer,
+} from "@earendil-works/pi-coding-agent";
+import {
+  getOsc8LinkAtColumn,
+  Markdown,
+  setCapabilityOverrides,
+  stripTerminalSequences,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
 import register, { cacheWslHrefs, linkLocalFiles } from "../src/file-links.ts";
 
 function project(t: TestContext) {
@@ -32,7 +44,7 @@ test("local files resolve against the session cwd; only the displayed label incl
 test("line ranges and GitHub line anchors keep their labels and link to the local file", (t) => {
   const { cwd, href } = project(t);
   const name = "src/foo.ts";
-  const source = "见 src/foo.ts:12-17，`src/foo.ts:12:5-17:8`、src/foo.ts#L12、[实现](src/foo.ts#L12-L17)。";
+  const source = "见 src/foo.ts:12-17，`src/foo.ts:12:5-17:8`、src/foo.ts#L12、[实现](src/foo.ts:12-17)。";
   const link = (label: string) => `[${label}](<${href(name)}>)`;
   const linked = linkLocalFiles(source, cwd);
   assert.equal(
@@ -44,12 +56,53 @@ test("line ranges and GitHub line anchors keep their labels and link to the loca
   assert.equal(linkLocalFiles(untouched, cwd), untouched);
 });
 
+test("Pi 1.11+ receives ordinary Markdown destinations verbatim, without extra file checks", (t) => {
+  const { cwd } = project(t);
+  const source = '[说明](README.md) [位置](src/foo.ts:12:3 "title") [空格](<src/说明 #1 (50%).md>) [缺失](missing.ts)';
+  const stat = t.mock.method(fs, "statSync");
+  syncBuiltinESMExports();
+  try {
+    for (const piVersion of ["1.11.0", "1.12.0", "2.0.0"]) {
+      assert.equal(linkLocalFiles(source, cwd, { piVersion }), source);
+    }
+    assert.equal(stat.mock.callCount(), 0);
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("native links and pi-bar enhancements coexist in one reply", (t) => {
+  const { cwd, href } = project(t);
+  const url = href("src/foo.ts");
+  const native = "[实现](src/foo.ts#L12-L17) [入口](src/foo.ts:12)";
+  const source = `${native} [范围](src/foo.ts:12:5-17:8 "title") src/foo.ts \`src/foo.ts\``;
+  const result = linkLocalFiles(source, cwd, { piVersion: "1.11.0" });
+  assert.equal(result, `${native} [范围](<${url}> "title") [src/foo.ts](<${url}>) [\`src/foo.ts\`](<${url}>)`);
+  assert.equal(linkLocalFiles(result, cwd, { piVersion: "1.11.0" }), result);
+});
+
+test("older Pi and Windows Terminal under WSL still need explicit file URLs", (t) => {
+  const { cwd, href } = project(t);
+  const source = '[说明](src/foo.ts "title") [实现](src/foo.ts#L12-L17) [位置](src/foo.ts:12:3)';
+  const expected = (url: string) => `[说明](<${url}> "title") [实现](<${url}>) [位置](<${url}>)`;
+  for (const piVersion of ["1.9.1", "1.10.0", "1.11.0-rc.1", "0.0.0"]) {
+    assert.equal(linkLocalFiles(source, cwd, { piVersion }), expected(href("src/foo.ts")));
+  }
+  const windowsHref = () => "file:///D:/project/src/foo.ts";
+  assert.equal(linkLocalFiles(source, cwd, { piVersion: "1.12.0", windowsHref }), expected(windowsHref()));
+});
+
 test("an existing filename ending in #L12 wins over the line anchor", (t) => {
   const { cwd, href } = project(t);
   for (const name of ["src/foo.ts#L12", "#L12"]) {
     writeFileSync(join(cwd, name), "");
     assert.equal(linkLocalFiles(`\`${name}\` [页内](#L12)`, cwd), `[\`${name}\`](<${href(name)}>) [页内](#L12)`);
   }
+  assert.equal(
+    linkLocalFiles("[文件](src/foo.ts#L12)", cwd, { piVersion: "1.11.0" }),
+    `[文件](<${href("src/foo.ts#L12")}>)`,
+  );
 });
 
 test("bare prose performs no file probes; explicit paths and quoted extensionless names still work", (t) => {
@@ -76,7 +129,7 @@ test("WSL redraws retry failed conversions, reuse absolute paths and recheck del
   const { cwd, href } = project(t);
   let calls = 0;
   const convert = cacheWslHrefs((path) => (++calls === 1 ? undefined : pathToFileURL(path).href));
-  const render = (label: string) => linkLocalFiles(label, cwd, convert);
+  const render = (label: string) => linkLocalFiles(label, cwd, { windowsHref: convert });
   assert.equal(render("README.md"), "README.md");
   assert.equal(render("README.md"), `[README.md](<${href("README.md")}>)`);
   assert.equal(render("./README.md:2"), `[./README.md:2](<${href("README.md")}>)`);
@@ -126,17 +179,24 @@ test("protects links, images, definitions, remote paths and code blocks from nes
 test("Pi renders encoded local OSC 8 links without exposing URLs or changing labels", (t) => {
   const { cwd, href } = project(t);
   const name = "src/说明 #1 (50%).md";
-  const theme = new Proxy({} as MarkdownTheme, { get: () => (text: string) => text });
+  initTheme("dark");
+  const theme = getMarkdownTheme();
   setCapabilityOverrides({ hyperlinks: true });
   t.after(() => setCapabilityOverrides({}));
   for (const [source, label, path] of [
     ["| File |\n| --- |\n| `" + name + "` |", name, name],
-    ['[the source](src/foo.ts "title")', "the source", "src/foo.ts"],
+    ['[the source](src/foo.ts:12-17 "title")', "the source", "src/foo.ts"],
   ]) {
     const transformed = linkLocalFiles(source, cwd);
     assert.equal(linkLocalFiles(transformed, cwd), transformed);
     const lines = new Markdown(transformed, 0, 0, theme).render(140);
-    assert.ok(lines.some((line) => line.includes(`\x1b]8;;${href(path)}\x1b\\${label}\x1b]8;;\x1b\\`)));
+    const text = lines.map(stripTerminalSequences);
+    assert.doesNotMatch(text.join("\n"), /file:\/\//);
+    const row = text.findIndex((line) => line.includes(label));
+    assert.ok(row >= 0);
+    const column = visibleWidth(text[row].split(label)[0]);
+    assert.equal(getOsc8LinkAtColumn(lines[row], column), href(path));
+    assert.equal(getOsc8LinkAtColumn(lines[row], column + visibleWidth(label)), undefined);
   }
 });
 
@@ -154,8 +214,8 @@ test("entry registers only an assistant display hook and falls back without hype
       transform = fn;
     },
   } as unknown as ExtensionAPI);
-  const apply = (isStreaming: boolean) =>
-    transform("README.md", { isStreaming, messageType: "assistant", availableWidth: 80 });
+  const apply = (isStreaming: boolean, source = "README.md") =>
+    transform(source, { isStreaming, messageType: "assistant", availableWidth: 80 });
   start({}, { mode: "tui", cwd });
   setCapabilityOverrides({ hyperlinks: false });
   t.after(() => setCapabilityOverrides({}));
@@ -165,6 +225,7 @@ test("entry registers only an assistant display hook and falls back without hype
   if (process.platform === "linux" && process.env.WSL_DISTRO_NAME && process.env.WT_SESSION) {
     const uri = /^\[README\.md\]\(<(file:\/\/[^>]+)>\)$/.exec(apply(false))?.[1];
     assert.ok(uri);
+    assert.equal(apply(false, "[说明](README.md:5)"), `[说明](<${uri}>)`);
     const windowsPath = fileURLToPath(uri, { windows: true });
     assert.equal(
       execFileSync("/usr/bin/wslpath", ["-u", windowsPath], { encoding: "utf8" }).trimEnd(),
