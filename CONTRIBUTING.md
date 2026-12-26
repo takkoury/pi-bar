@@ -4,7 +4,7 @@
 
 ## 准备环境
 
-准备 Git 和目标版本的 Pi。Node.js 须同时满足本包（22.18+）和 Pi 的要求。开发环境为 Windows、Node.js 24.19。项目检查使用 Pi 1.9.1，Persistent 另在 Pi 1.10.0 下验证。两个版本均要求 Node.js 22.19+。
+准备 Git 和目标版本的 Pi。Node.js 须同时满足本包（22.18+）和 Pi 的要求。例如，Pi 1.12.0 要求 Node.js 22.19+。
 
 ```sh
 npm ci --legacy-peer-deps
@@ -80,6 +80,8 @@ git diff --check
 ```
 
 `check` 依次检查 Prettier、TypeScript 和 Node.js 测试。测试不调用收费模型。真实 Git 用例只使用临时目录和本地远端。Windows 进程测试需要 Git for Windows 提供的 shell。
+
+[GitHub Actions](.github/workflows/ci.yml) 在推送到 `main` 或创建、更新 PR 时运行同一套检查，覆盖 Ubuntu（Node.js 22）和 Windows（Node.js 24）。CI 临时安装同一版本的三个 Pi 包。升级测试用的 Pi 时，修改工作流中的 `PI_VERSION` 即可，无需更改项目的 `peerDependencies` 或锁文件。
 
 按改动范围补充验证。
 
